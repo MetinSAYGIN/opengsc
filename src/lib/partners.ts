@@ -14,7 +14,10 @@ type PartnerEntry<Id extends string = string> = {
   tileBg: string;
   imgStyle: CSSProperties;
   /** Translation key of a running promo badge; omit when the partner has none. */
-  promo?: "partnersPromoMarket369";
+  promo?: "partnersPromoMarket369" | "partnersPromoZooproxy" | "partnersPromoLoopway" | "partnersPromoZikcards" | "partnersPromoPsbproxy" | "partnersPromoProxylane" | "partnersPromoXcloak";
+  /** Per-partner link rel override. Default at the render sites is "noopener noreferrer";
+   *  set this only when the partner marked OUR links the same way (mirrored treatment). */
+  rel?: string;
 };
 
 // 369 Links Market leads the wall while their top-up bonus promo runs (user's call,
@@ -132,6 +135,128 @@ const PARTNERS = [
     logo: "/partners/sk5data-logo.png",
     tileBg: "#ffffff",
     imgStyle: { maxWidth: "84px", maxHeight: "30px" } as CSSProperties,
+  },
+  {
+    id: "Zooproxy",
+    name: "Zooproxy",
+    href: "https://zooproxy.com/?kwd=LQ-opengsc",
+    logo: "/partners/zooproxy-logo.svg",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "20px" } as CSSProperties,
+    promo: "partnersPromoZooproxy",
+  },
+  {
+    id: "Loopway",
+    name: "Loopway",
+    href: "https://loopway.io",
+    logo: "/partners/loopway-logo.svg",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "21px" } as CSSProperties,
+    promo: "partnersPromoLoopway",
+  },
+  {
+    id: "Zikcards",
+    name: "ZikCards",
+    href: "https://zikcards.com",
+    logo: "/partners/zikcards-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "19px" } as CSSProperties,
+    promo: "partnersPromoZikcards",
+  },
+  {
+    id: "Psbproxy",
+    name: "PSB Proxy",
+    href: "https://psbproxy.io",
+    logo: "/partners/psb-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "32px" } as CSSProperties,
+    promo: "partnersPromoPsbproxy",
+  },
+  {
+    id: "Psbhosting",
+    name: "PSB Hosting",
+    href: "https://psb.hosting",
+    logo: "/partners/psb-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "32px" } as CSSProperties,
+  },
+  {
+    id: "Rolaproxy",
+    name: "Rolaproxy",
+    href: "https://www.rolaproxy.com?lj=03&pt=opengsc&rop=wangym",
+    logo: "/partners/rolaproxy-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "32px" } as CSSProperties,
+  },
+  {
+    id: "Everyinfra",
+    name: "EveryInfra",
+    href: "https://everyinfra.com/en?utm_source=opengsc",
+    logo: "/partners/everyinfra-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "40px" } as CSSProperties,
+  },
+  {
+    id: "Telegramexpert",
+    name: "Telegram Expert",
+    href: "https://goo.su/AQbU",
+    logo: "/partners/telegramexpert-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "24px" } as CSSProperties,
+    // They placed our links as nofollow sponsored — mirrored back (2026-11-18).
+    rel: "nofollow sponsored noopener noreferrer",
+  },
+  {
+    id: "Huoxing",
+    name: "Huoxing Shop",
+    href: "https://hxpuzi.com/?utm_source=opengsc",
+    logo: "/partners/huoxing-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "24px" } as CSSProperties,
+  },
+  {
+    id: "Proxylane",
+    name: "ProxyLane",
+    href: "https://proxylane.dev/?utm_source=opengsc",
+    logo: "/partners/proxylane-logo.png",
+    tileBg: "#0b0e16",
+    imgStyle: { maxHeight: "36px" } as CSSProperties,
+    promo: "partnersPromoProxylane",
+  },
+  {
+    id: "Deiter",
+    name: "deiter-shop.ru",
+    href: "https://deiter-shop.ru/?utm_source=opengsc",
+    logo: "/partners/deiter-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxWidth: "84px", maxHeight: "16px" } as CSSProperties,
+  },
+  {
+    id: "Portproof",
+    name: "Portproof",
+    href: "https://portproof.org/?utm_source=opengsc",
+    logo: "/partners/portproof-logo.svg",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "40px" } as CSSProperties,
+  },
+  {
+    id: "Cliproxy",
+    name: "CliProxy",
+    href: "https://cliproxy.com/?kwd=ty-Opengsc",
+    logo: "/partners/cliproxy-logo.png",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "40px" } as CSSProperties,
+  },
+  {
+    // OpenGSC only — the built-in tracker makes XCloak a competitor of Orbitra,
+    // so it is deliberately absent from the Orbitra partner wall.
+    id: "Xcloak",
+    name: "XCloak",
+    href: "https://xcloak.cc/?utm_source=opengsc&utm_medium=partner&utm_campaign=partners",
+    logo: "/partners/xcloak-logo.svg",
+    tileBg: "#ffffff",
+    imgStyle: { maxHeight: "40px" } as CSSProperties,
+    promo: "partnersPromoXcloak",
   },
 ] as const satisfies readonly PartnerEntry[];
 

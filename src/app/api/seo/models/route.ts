@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { workspaceUserId } from "@/lib/team/workspace";
 import { loggedFetch } from "@/lib/providerLog/log";
+import { ollamaEndpoint } from "@/lib/providerDefaults";
 
 // POST /api/seo/models  { provider, apiKey, baseUrl? }
 // Fetches the live model list from the provider's API (server-side to avoid CORS).
@@ -14,7 +15,9 @@ export async function POST(req: Request) {
   const b = await req.json();
   const provider = String(b.provider ?? "");
   const apiKey = String(b.apiKey ?? "");
-  if (!provider || !apiKey) return NextResponse.json({ error: "missing", models: [] }, { status: 400 });
+  // Ollama is the one provider that works without a key (the local daemon is unauthenticated);
+  // discovery must not refuse it just because the key field is empty.
+  if (!provider || (!apiKey && provider !== "ollama")) return NextResponse.json({ error: "missing", models: [] }, { status: 400 });
 
   try {
     const models = await listModels(provider, apiKey, String(b.baseUrl ?? "").trim() || undefined);
@@ -225,6 +228,53 @@ async function listModels(provider: string, apiKey: string, baseUrl?: string): P
 
   if (provider === "qwen") {
     return QWEN_FALLBACK;
+  }
+
+  if (provider === "ollama") {
+    // Two catalogues behind one provider id. The endpoint resolves exactly like the chat path
+    // (lib/providerDefaults.ts ollamaEndpoint): a stored override wins, a key means Ollama
+    // Cloud, no key means the local daemon. Discovery must therefore query the SAME host the
+    // paid calls will use — otherwise "Load models" on a Cloud key lists the daemon's 3 local
+    // pulls and the user picks a model the cloud account has never heard of.
+    //
+    // The OpenAI-compatibility layer is tried first (GET /v1/models, which is also what Cloud
+    // serves); the native /api/tags is the fallback and the label source of last resort (it
+    // carries size, which the OpenAI shape does not). A default local install is unauthenticated,
+    // so the key header goes out only when a key exists.
+    const raw = ollamaEndpoint(apiKey, baseUrl).replace(/\/+$/, "");
+    const root = /\/v1$/.test(raw) ? raw : `${raw}/v1`;
+    const origin = root.replace(/\/v1$/, "");
+    const auth: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const parseIds = (data: { data?: IdModel[] }): M[] =>
+      (data?.data ?? []).map((m) => ({ id: m.id as string, label: m.id as string })).filter((m) => m.id);
+    try {
+      const { res, call } = await loggedFetch(`${root}/models`, { headers: { Accept: "application/json", ...auth }, signal: timeout }, { provider: "ollama" });
+      if (res.ok) {
+        const models = parseIds(await res.json());
+        call.finish();
+        if (models.length) return models;
+      } else {
+        call.finish({ error: `ollama /v1/models ${res.status}` });
+      }
+    } catch { /* fall through to the native endpoint */ }
+    try {
+      // Native catalogue: [{ name, size, modified_at, ... }]. Names ARE the ids chat calls want.
+      const { res, call } = await loggedFetch(`${origin}/api/tags`, { headers: { Accept: "application/json", ...auth }, signal: timeout }, { provider: "ollama" });
+      if (!res.ok) { call.finish({ error: `ollama /api/tags ${res.status}` }); return []; }
+      const data = await res.json();
+      call.finish();
+      const arr: { name?: string; size?: number }[] = data?.models ?? [];
+      return arr
+        .filter((m) => m.name)
+        .map((m) => ({
+          id: m.name as string,
+          // Human-readable size when the daemon reports it (embedders pull multi-GB, knowing
+          // which entry is the 2 GB chat model vs the 1.2 GB embedder saves a wrong pick).
+          label: m.size ? `${m.name} · ${(m.size / 1_073_741_824).toFixed(1)} GB` : (m.name as string),
+        }));
+    } catch (e) {
+      throw new Error(`ollama unreachable: ${String((e as Error)?.message ?? e)}`);
+    }
   }
 
   return [];

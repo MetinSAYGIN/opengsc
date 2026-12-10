@@ -100,6 +100,7 @@ model User {
   neuralIndexerToken String?
   xmlRiverUserId     String?
   xmlRiverApiKey     String?
+  xmlRiverPriceUsd   Float?   // optional per-check price the operator knows from their XML River tariff — drives the run's cost estimate; null = count-only estimate
   twoIndexToken      String?
 
   // Custom Indexer Bot Farm
@@ -109,6 +110,7 @@ model User {
   // SEO Tools background generation jobs
   seoJobs             SeoJob[]
   genBatches          SeoBatch[]
+  serpCheckRuns       SerpCheckRun[] // index-check queue runs (src/lib/indexing/checkQueue.ts)
 
   // Content Operations is a publishing workflow layered on top of the existing
   // Demand / Outline / Text / Rewrite tools. Repository credentials stay server-only.
@@ -194,6 +196,11 @@ model Site {
   // Oldest day whose per-query rows (QueryDaily) are stored completely — the backfill cursor.
   // Null until the first sync that writes query history. See src/lib/gsc/queryHistoryPlan.ts.
   queryHistoryFrom DateTime?
+
+  // When this property's GSC sync last succeeded. Updated only after the web rollup
+  // call returns — never from the newest DailyMetric date. Search Console data lags
+  // 2–3 days, so a metric date would paint every healthy site yellow each morning.
+  lastGscSyncAt    DateTime?
 
   // Dashboard decluttering, as workspace properties rather than browser state. A hidden site
   // drops out of the site-wide opportunity reports (striking distance, cannibalization, decay)
@@ -699,7 +706,7 @@ model QueryDaily {
 }
 
 // ─── Rank Tracker (SERP position monitoring) ─────────────────────────────────
-// Tracked keywords are checked daily by the in-app scheduler (rankScheduler) via the
+// Tracked keywords are checked by the in-app scheduler (rankScheduler) via the
 // user's configured SERP provider (Serper.dev / DataForSEO — same keys as SEO Tools).
 model TrackedKeyword {
   id            String    @id @default(cuid())
@@ -710,6 +717,10 @@ model TrackedKeyword {
   lang          String    @default("en")      // hl code
   createdAt     DateTime  @default(now())
   lastCheckedAt DateTime?
+  // When a check with no error last wrote the position below. Not lastCheckedAt:
+  // ops scripts set that into the future (2099-01-01) to throttle the scheduler.
+  // The Positions badge reads this column. Null = no successful check yet.
+  lastSuccessfulCheckAt DateTime?
 
   // Denormalized latest state for cheap list rendering
   lastPosition  Int?      // null = not found in scanned depth
@@ -1461,11 +1472,87 @@ model Annotation {
   description String?
   scope       String   @default("all") // "all" | "pages"
   urls        String?  // newline-separated URL filters, used when scope = "pages"
+  // What kind of event this is — src/lib/annotations/events.ts EVENT_TYPES. Drives marker colour,
+  // the tab filter and how the row is scored.
+  eventType   String   @default("note")
+  // folder_move / subdomain_move only: canonical URL prefixes (absolute, trailing "/"). Scored by
+  // prefix match against per-page DailyMetric rows, inside this site's own property.
+  fromPrefix  String?
+  toPrefix    String?
   createdAt   DateTime @default(now())
 
   site Site @relation(fields: [siteId], references: [id], onDelete: Cascade)
 
   @@index([siteId, date])
+}
+
+// A move of a whole site to another Search Console property — a new domain after a block, or a
+// subdomain that is its own URL-prefix property (src/lib/siteMoves). Chains are linear: at most one
+// move out and one in per site. No relation to Site on purpose: read through raw SQL like
+// Annotation, joined to Site for ownership, and a deleted site simply drops out of its chain.
+model SiteMove {
+  id          String   @id @default(cuid())
+  userId      String
+  fromSiteId  String
+  toSiteId    String
+  date        DateTime // UTC midnight of the move day
+  reason      String   @default("other") // block_regulator | block_isp | google_penalty | rebrand | other
+  redirect301 Boolean  @default(false)
+  note        String?
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@index([fromSiteId])
+  @@index([toSiteId])
+}
+
+// Chains as groups of hosts (src/lib/chains/groups.ts) — one slot of a site network whose domains
+// replace each other, sometimes daily. Members are plain hosts, not Site rows: a domain that lives a
+// day in Rybbit never gets a Search Console property. A host is in at most one chain per workspace.
+model ChainGroup {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String
+  // A host without a chain that picks up the traffic a member lost joins this chain by itself.
+  autoAdd   Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model ChainMember {
+  id      String   @id @default(cuid())
+  userId  String
+  groupId String
+  host    String
+  addedBy String   @default("manual") // manual | auto | moves
+  addedAt DateTime @default(now())
+
+  @@unique([userId, host])
+  @@index([groupId])
+}
+
+// Hourly switch detector output (src/lib/chains/switches.ts). One row per host losing its share of
+// the traffic, keyed by the UTC hour the loss was confirmed: "drop" while nobody has picked the
+// traffic up, upgraded in place to "switch" when another host does (within a day). The unique key
+// makes a re-run over the same hours a no-op and keeps one loss one event.
+model ChainSwitch {
+  id           String    @id @default(cuid())
+  userId       String
+  groupId      String?
+  kind         String    // switch | drop
+  fromHost     String
+  toHost       String?
+  hour         DateTime  // UTC hour the drop was confirmed
+  riseHour     DateTime? // UTC hour the new host's rise was confirmed
+  fromBaseline Int       // users/hour the host had before
+  fromLast     Int       // users/hour over the confirming hours
+  toLast       Int?      // users/hour of the new host when its rise was confirmed
+  autoAdded    Boolean   @default(false)
+  createdAt    DateTime  @default(now())
+
+  @@unique([userId, fromHost, hour])
+  @@index([userId, hour])
 }
 
 // Magic-links purchase ledger (src/lib/magiclinks/purchases.ts) — one row per accepted brief
@@ -2304,6 +2391,37 @@ model SerpProjectHost {
   @@index([projectId, keywords])
 }
 
+// ─── Browser SERP captures (wave-ext E5) ─────────────────────────────────────
+// One Google results page saved from the browser extension. Deliberately NOT a SerpSnapshot:
+// it was taken from the user's own IP/account (personalised, usually one page deep), so it never
+// enters diffs, storms, volatility baselines, SerpProjectHost or retention thinning. Rows reuse
+// the SerpUrl/SerpHost dictionaries, so the domain catalogue (age/DR) and enrichment work on it.
+model SerpCapture {
+  id         String   @id @default(cuid())
+  userId     String                          // workspace owner (extAuth → auth.userId)
+  projectId  String?                         // SerpProject that tracks this keyword in the same country/lang; null = loose
+  keywordId  String?                         // SerpKeyword in that project, when it exists
+  keyword    String                          // normaliseKeyword(); ≤ 191
+  engineHost String                          // "www.google.gr"
+  country    String   @default("")           // gl as detected, 2 letters lower-case; "" = unknown
+  lang       String   @default("")           // hl as detected; "" = unknown
+  device     String   @default("desktop")    // desktop | mobile
+  page       Int      @default(1)            // 1-based results page
+  startPos   Int      @default(1)            // absolute position of the first organic row on the page
+  got        Int      @default(0)            // organic rows stored
+  // JSON: [position, urlId][] ordered by position — the same shape as SerpSnapshot.rows
+  rows       String   @default("[]")
+  // JSON: string[] — subset of CAPTURE_FEATURES (types.ts)
+  features   String   @default("[]")
+  // JSON: { position: number; title: string; snippet: string }[] — title ≤ 200, snippet ≤ 300 chars
+  snippets   String   @default("[]")
+  note       String   @default("")
+  capturedAt DateTime @default(now())
+
+  @@index([userId, capturedAt])
+  @@index([projectId, keyword])
+}
+
 // ─── Uptime monitor (T2) ─────────────────────────────────────────────────────
 // One HTTP check per site every intervalMin. Raw checks are kept 7 days; UptimeDaily keeps the
 // long history (uptime %, latency) forever at one row per monitor per UTC day. An incident is
@@ -2930,4 +3048,99 @@ model SeoBatchItem {
   @@index([batchId, status])
   @@index([userId, status, nextAttemptAt])
   @@index([dependsOnItemId])
+}
+
+// A mass index-check run (the /index-check queue): one user action → N URLs checked sequentially
+// in the background against a paid provider (a `site:` SERP query, or XML River's direct
+// indexed? endpoint). Same architecture as SeoBatch — durable items, in-process slots — minus
+// priorities, phases and retries: a failed provider call is recorded as an error verdict, never
+// retried, because every attempt costs money. See src/lib/indexing/checkQueue.ts.
+model SerpCheckRun {
+  id                String    @id @default(cuid())
+  userId            String
+  name              String    @default("")
+  provider          String // "xmlriver" | any runSerp provider (serper, dataforseo, scrapingrobot, aparser)
+  source            String    @default("urls") // "sites" | "urls" | "donors" — how the URL list was collected
+  status            String    @default("active") // "active" | "paused" | "done" | "cancelled"
+  statusReason      String    @default("") // why a run paused itself ("auto_paused_errors" circuit breaker)
+  consecutiveErrors Int       @default(0) // reset on any answered item, bumped on each error verdict
+  pauseAfterErrors  Int       @default(10) // 0 disables the breaker
+  estCostUsd        Float? // the estimate shown at confirm time; actual spend lives in ApiUsage
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  finishedAt        DateTime?
+
+  user  User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items SerpCheckItem[]
+
+  @@index([userId, createdAt])
+}
+
+// One URL inside a SerpCheckRun. The verdict column uses the same vocabulary and semantics as
+// SitemapUrl.serpIndex* — error means the provider failed (captcha, auth, network), NEVER
+// "not indexed". Foreign URLs (donors, drops) carry no siteId and are never persisted to the
+// sitemap inventory.
+model SerpCheckItem {
+  id         String    @id @default(cuid())
+  runId      String
+  url        String // the caller's spelling — deduped at create time by comparison form
+  siteId     String? // resolved owning site at create time; null = foreign URL
+  status     String    @default("queued") // "queued" | "running" | "completed" | "error" | "skipped"
+  verdict    String? // "indexed" | "not_indexed" | "error" (error only on status "error")
+  matchedUrl String? // the SERP URL that matched (set on "indexed")
+  detail     String? // provider error text (set on error)
+  checkedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  run SerpCheckRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, url])
+  @@index([runId, status])
+}
+
+/// A connector link: a separate MCP token made for one client (typically Claude Desktop, whose
+/// connector dialog only takes a URL). Read + free actions by default; the owner turns publishing
+/// and spending on per link. Only the hashed form of the token is stored (src/lib/security/apiTokens.ts).
+model McpLink {
+  id         String    @id @default(cuid())
+  userId     String
+  label      String    @default("")
+  /// "<first 12 chars>:sha256:<hex>" — the lookup key; the token itself is never stored.
+  tokenHash  String    @unique
+  allowWrite Boolean   @default(false)
+  allowSpend Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  lastIp     String?
+  /// JSON: string[] — addresses this link was used from, most recent first, max 20
+  knownIps   String    @default("[]")
+
+  @@index([userId])
+}
+
+// ─── Assistant ─────────────────────────────────────────────────────────────────
+// One row per conversation with the built-in assistant (src/lib/assistant). Personal to the
+// person who had it: userId is the signed-in member, not the workspace owner, so two members
+// never read each other's chats. The history, the calls waiting for a click and the tools the
+// model activated are JSON in the shapes agent.ts defines; a row is only ever read through
+// store.ts, which validates them on the way out.
+model AssistantChat {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String   @default("")
+  /// JSON: AssistantTurn[] — the model-facing history
+  messages  String   @default("[]")
+  /// JSON: PendingCall[] — calls waiting for the user's Run; executed from here, never from the browser
+  pending   String   @default("[]")
+  /// JSON: string[] — registry tools the model activated with load_tools
+  tools     String   @default("[]")
+  /// JSON: { lang, page } — the language and open page of the last user message
+  context   String   @default("{}")
+  /// Model turns spent on the current user message
+  steps     Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, updatedAt])
 }

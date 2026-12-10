@@ -8,7 +8,8 @@ import { readUrlParam, writeUrlParam } from "@/lib/urlParam";
 import SeoContentAnalysis from "@/components/SeoContentAnalysis";
 import SeoJobProgress from "@/components/SeoJobProgress";
 import SeoRecentList from "@/components/SeoRecentList";
-import { getSeoGenCreds, getTaskCreds, getSerpCreds, getFirecrawlKey, loadPolicies, getActivePolicyName } from "@/lib/seo/keys";
+import { getSeoGenCreds, getTaskCreds, getSerpCreds, getFirecrawlKey, loadPolicies, getActivePolicyName , aiCredsReady } from "@/lib/seo/keys";
+import { useSerpReadiness } from "@/lib/seo/useSerpReadiness";
 import { COUNTRIES, LANGUAGES, defaultLanguageFor } from "@/lib/seo/regions";
 import { takeView } from "@/lib/seo/history";
 import { startJob, importJob } from "@/lib/seo/jobs";
@@ -67,8 +68,9 @@ export default function AnalysisPage() {
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
   const serpCreds = mounted ? getSerpCreds() : { provider: "", apiKey: "" };
+  const serpReady = useSerpReadiness(serpCreds);
   const ai = mounted ? getSeoGenCreds() : { provider: "", apiKey: "", model: "" };
-  const noKeys = !serpCreds.apiKey || !ai.apiKey;
+  const noKeys = !serpReady || !aiCredsReady(ai);
 
   useEffect(() => {
     const v = takeView();
@@ -91,7 +93,7 @@ export default function AnalysisPage() {
     setErr("");
     if (!keyword.trim()) { setErr(t("seoErrFillKwUrl")); return; }
     const { provider: sp, apiKey: sk, baseUrl: sbu } = getSerpCreds();
-    if (!sk) { setErr(t("seoErrNoSerpKey")); return; }
+    if (!serpReady) { setErr(t("seoErrNoSerpKey")); return; }
     setBusy(true); setStage(t("seoStageSerp"));
     try {
       // Saver #3: cache SERP by query for 30 min — re-running the same keyword won't re-hit the API.

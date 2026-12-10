@@ -30,18 +30,23 @@ import { scrapePage } from "@/lib/seo/scrape";
 import { maskAIPatterns, headingCounts } from "@/lib/seo/rewrite";
 import { runRewriteBatch, type RewriteBatchState } from "@/lib/seo/rewriteBatch";
 import { factDrift, driftSeverity } from "@/lib/seo/factDrift";
+import { originalityReport, originalityBrief } from "@/lib/seo/originality";
 import { uniquenessPct, wordCount } from "@/lib/seo/textMetrics";
 import { genByType } from "@/lib/seo/generate";
 import { failStaleSeoJobs, touchSeoJob, withSeoJobHeartbeat } from "@/lib/jobs/lifecycle";
 import { coerceOutline } from "./outlineShape";
-import { saveJobToHistory } from "@/lib/seo/historyServer";
+import { saveJobToHistory, historyMetaFrom } from "@/lib/seo/historyServer";
+import { emptyResultReason } from "@/lib/seo/resultGuard";
 import { pickLiveProvider } from "@/lib/seo/providerPing";
 import { pathOf, urlMatches, urlFragmentMatches } from "./urlMatch";
 import { resolveJobPayload, fetchSavedOutline } from "@/lib/seo/jobPayload";
 import {
   createGenBatch, listGenBatches, getGenBatch,
   pauseBatch, resumeBatch, cancelBatch, retryBatchFailures,
+  getGenQueueSettings, saveGenQueueSettings, kickGenQueue,
 } from "@/lib/seo/genQueue/queue";
+import { syncLLMKeyConcurrency } from "@/lib/seo/genQueue/settings";
+import { getLLMThrottleState } from "@/lib/llm";
 import type { BatchItemInput } from "@/lib/seo/genQueue/plan";
 
 const jobs = () => dbAny.seoJob;
@@ -323,6 +328,43 @@ export const OPTIMIZE_TOOLS: McpTool[] = [
   },
 
   {
+    name: "analyze_originality",
+    cost: "local",
+    description:
+      "FREE and deterministic — no model is called. Measures how ORIGINAL a page is against its template siblings (other cities, services or products built from the same template): the axis that decides whether near-duplicate pages get indexed at all, independent of whether the text reads as AI. Reports shingle gain (share of 3-word phrases no sibling has — catches copy-paste, inflated by paraphrase), substance gain (numbers, dates and identifiers no sibling has, per 1000 words — paraphrase cannot fake it), structure flags (data table, unique subheadings, unique anchors), the closest sibling's similarity (shingles.closest = its index in `siblings`; siblings under 30 words are counted in `skipped`), a 0–100 score and a band (template / borderline / original; ≥0.8 similarity to any sibling is always template). Get sibling texts with fetch_page_content first. Pass `facts` — what is actually known about this page — to also get a rewrite instruction that only allows those facts to be added. This is a proxy, not Google's internal originalContentScore.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "The page text (Markdown keeps tables, headings and links measurable)" },
+        siblings: { type: "array", items: { type: "string" }, description: "Texts of sibling pages from the same template family, up to 50" },
+        facts: { type: "string", description: "Optional: verified page-specific facts (jobs, prices, dates, reviews). Returns a rewrite instruction built from them." },
+      },
+      required: ["text", "siblings"],
+    },
+    handler: async (_userId, args) => {
+      const text = String(args.text ?? "");
+      if (!text.trim()) throw new Error("Missing required argument: text");
+      // No filtering here: shingles.closest indexes this array as the agent sent it, and the
+      // metric already drops siblings under 30 words (reported as `skipped`).
+      const siblings = (Array.isArray(args.siblings) ? args.siblings : []).slice(0, 50).map(x => String(x ?? ""));
+      if (!siblings.some(s => s.trim())) throw new Error("Pass at least one sibling text — originality is measured against something.");
+      const r = originalityReport(text, siblings);
+      const facts = String(args.facts ?? "");
+      return {
+        ...r,
+        note: r.siblings === 0
+          ? "No sibling had enough text (≥30 words) to compare against — the score is not meaningful."
+          : r.short
+            ? "Short text: too little volume to prove uniqueness. Add a block with page-specific facts rather than rewording."
+            : undefined,
+        // Only when facts were supplied: without them the honest instruction is "restructure, do
+        // not invent", and an agent can write that itself.
+        rewriteInstruction: facts.trim() ? originalityBrief(r, facts) : undefined,
+      };
+    },
+  },
+
+  {
     name: "start_rewrite_job",
     cost: "paid",
     description:
@@ -574,7 +616,9 @@ export const OPTIMIZE_TOOLS: McpTool[] = [
         if (!picked.ok) {
           return { ok: false as const, error: `provider_unreachable: ${picked.error} — the provider answered no pre-flight ping. Switch the model/provider for this task in SEO Tools → Settings.` };
         }
-        return genByType(type, payload as unknown as GenPayload);
+        const out = await genByType(type, payload as unknown as GenPayload);
+        const empty = out.ok ? emptyResultReason(type, out.data) : null;
+        return empty ? { ok: false as const, error: empty } : out;
       })())
         .then(async r => {
           await jobs().update({
@@ -587,7 +631,7 @@ export const OPTIMIZE_TOOLS: McpTool[] = [
           // agent-started job has no browser to do that, so the server files it itself.
           // This is what makes a finished outline selectable in the Text generator's
           // structure picker and listed by get_generations.
-          if (r.ok) await saveJobToHistory(userId, job, r.data);
+          if (r.ok) await saveJobToHistory(userId, job, r.data, historyMetaFrom(null, payload));
         })
         .catch(async (e: unknown) => {
           try {
@@ -825,18 +869,44 @@ export const OPTIMIZE_TOOLS: McpTool[] = [
     name: "batch_action",
     cost: "local",
     description:
-      "FREE: control a generation batch. pause stops picking new items (running ones finish — killing a mid-generation job wastes what was already paid); resume clears the error streak and restarts picking (use after the provider is healthy again); cancel skips everything still queued; retry requeues the batch's terminal errors AND skips with a fresh attempt budget. A batch auto-paused by the circuit breaker (statusReason \"auto_paused_errors\") needs exactly this: fix the provider, then resume + retry.",
+      "FREE: control a generation batch, or (action=configure) the queue's thread settings. pause stops picking new items (running ones finish — killing a mid-generation job wastes what was already paid); resume clears the error streak and restarts picking (use after the provider is healthy again); cancel skips everything still queued; retry requeues the batch's terminal errors AND skips with a fresh attempt budget. A batch auto-paused by the circuit breaker (statusReason \"auto_paused_errors\") needs exactly this: fix the provider, then resume + retry.",
     inputSchema: {
       type: "object",
       properties: {
-        batchId: { type: "string", description: "The batch to act on" },
-        action: { type: "string", enum: ["pause", "resume", "cancel", "retry"], description: "What to do" },
+        batchId: { type: "string", description: "The batch to act on (not needed for action=configure)" },
+        action: { type: "string", enum: ["pause", "resume", "cancel", "retry", "configure"], description: "What to do. configure = read/change the workspace queue settings (threads) — applies to every batch immediately" },
+        concurrency: { type: "number", description: "action=configure: PAGES generated at once by the queue (1–16). Each page fans out to ~2 parallel LLM calls." },
+        providerConcurrency: { type: "number", description: "action=configure: max simultaneous LLM requests per API key across the WHOLE instance — batch, start_generation_job and UI jobs all pass this gate (0 = unlimited, max 32). This is the knob for provider 429s; it also self-lowers automatically for 10 min after a 429." },
+        retryAttempts: { type: "number", description: "action=configure: extra attempts per failed item (0–5)" },
+        retryDelayMin: { type: "number", description: "action=configure: minutes before a failed item is retried (1–1440)" },
       },
-      required: ["batchId", "action"],
+      required: ["action"],
     },
     handler: async (userId, args) => {
       const batchId = String(args.batchId ?? "").trim();
       const action = String(args.action ?? "");
+      if (action === "configure") {
+        const cur = await getGenQueueSettings(userId);
+        const pick = (k: "concurrency" | "providerConcurrency" | "retryAttempts" | "retryDelayMin", min: number, max: number) =>
+          args[k] == null || !Number.isFinite(Number(args[k])) ? cur[k] : Math.max(min, Math.min(max, Math.round(Number(args[k]))));
+        const next = {
+          ...cur,
+          concurrency: pick("concurrency", 1, 16),
+          providerConcurrency: pick("providerConcurrency", 0, 32),
+          retryAttempts: pick("retryAttempts", 0, 5),
+          retryDelayMin: pick("retryDelayMin", 1, 1440),
+        };
+        const changed = JSON.stringify(next) !== JSON.stringify(cur);
+        if (changed) await saveGenQueueSettings(userId, next);
+        const effectiveProviderLimit = await syncLLMKeyConcurrency();
+        if (changed && !next.paused) kickGenQueue();
+        return {
+          ok: true, action, changed, settings: next,
+          // The strictest limit configured by any workspace on this instance wins.
+          effectiveProviderLimit,
+          throttled: getLLMThrottleState(),
+        };
+      }
       if (!batchId) throw new Error("batchId is required.");
       if (action === "pause") { await pauseBatch(userId, batchId); return { ok: true, action, batchId }; }
       if (action === "resume") { await resumeBatch(userId, batchId); return { ok: true, action, batchId }; }

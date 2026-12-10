@@ -35,9 +35,10 @@ import pkg from "../../../package.json";
 import { getUserGoogleAccounts, makeOAuth2, queryGsc, isoDaysAgo } from "@/lib/gscQuery";
 import {
   type McpTool, type ToolCost,
-  sinceDate, lim, pct, r1, resolveSite, resolveSites, siteArg, siteOrAllArg,
+  lim, pct, r1, resolveSite, resolveSites, siteArg, siteOrAllArg,
 } from "./shared";
 import { DATA_TOOLS, dataModuleCounts } from "./toolsData";
+import { checkSqlitePlan, screenSqlText, stripSecretKeys } from "./sqlGuard";
 import { OPTIMIZE_TOOLS } from "./toolsOptimize";
 import { METRICS_TOOLS } from "./toolsMetrics";
 import { DEMAND_TOOLS } from "./toolsDemand";
@@ -46,10 +47,12 @@ import { SOURCE_AUDIT_TOOLS } from "./toolsSourceAudit";
 import { DROPS_TOOLS } from "./toolsDrops";
 import { PBN_TOOLS } from "./toolsPbn";
 import { SERPMON_TOOLS } from "./toolsSerpMon";
+import { SERP_CAPTURE_TOOLS } from "./toolsSerpCaptures"; // wave-ext E5 (E0 registers)
 // Wave-oct contour arrays (CONTRACT.md §5) — empty stubs until their tasks land:
 // toolsMeta (T1), toolsUptime (T2), toolsIndex (T4), toolsMentions (T6), toolsVisibility (T7).
 import { META_TOOLS } from "./toolsMeta";
 import { UPTIME_TOOLS } from "./toolsUptime";
+import { CHAINS_TOOLS } from "./toolsChains";
 import { LOGS_TOOLS } from "./toolsLogs";
 import { INDEX_TOOLS } from "./toolsIndex";
 import { MENTIONS_TOOLS } from "./toolsMentions";
@@ -66,10 +69,19 @@ import { REPORTS_TOOLS } from "./toolsReports";
 import { LEADS_TOOLS } from "./toolsLeads";
 import { CONTEXT_TOOLS } from "./toolsContext";
 import { PUBLISH_TOOLS } from "./toolsPublish";
+import { AI_READY_TOOLS } from "./toolsAiReady";
 import { rawQuery } from "@/lib/db/raw";
 import { findStriking } from "@/lib/striking/query";
 import { findCannibalization } from "@/lib/cannibalization/query";
 import { findRelatedIntent } from "@/lib/cannibalization/related";
+import {
+  type DayWindow, type MetricSum, type PageSum, type QuerySum,
+  lastDaysWindow, previousDayWindow, clampDays, byClicks, foldPages, scopeToPage, sumOf,
+  toMetrics, avgPosition, pageQuerySource, summaryNote, noPageNote, noQueryRowsNote, storedFromNote,
+  readRollup, readPages, readQueries, readPageQueriesDaily, readSummaryQueries,
+  pageQueryHistoryBounds, queryHistoryCovers, firstStoredDay,
+} from "@/lib/gsc/performance";
+import { QUERY_PAGE_DAILY_DAYS } from "@/lib/gsc/reportData";
 
 export type { McpTool, ToolCost };
 
@@ -99,60 +111,95 @@ const CORE_TOOLS: McpTool[] = [
     name: "get_search_performance",
     cost: "local",
     description:
-      "Google Search Console performance for one site from the local metrics store: totals (clicks, impressions, CTR, avg position) plus the top rows grouped by query or page over a date window. Use dimension=query for keyword analysis, dimension=page to find top/weak pages. Pass `page` to see which queries drive traffic to ONE specific page.",
+      "Google Search Console web-search performance for one site from the local metrics store: totals (clicks, impressions, CTR, avg position) plus the top rows grouped by query or page over a window of whole days. Use dimension=query for keyword analysis, dimension=page to find top/weak pages. Pass `page` to see the queries that drive ONE specific page. Every answer carries the window it was computed over (`window`): normally the last `days` days ending two days back, where Search Console's numbers are final. Where the day-by-day rows for a site or a page do not reach that far back, the answer is the stored 90-day summary instead and `note` says so.",
     inputSchema: {
       type: "object",
       properties: {
         site: siteArg,
-        days: { type: "number", description: "Lookback window in days (default 28, max 480)" },
+        days: { type: "number", description: "Window length in whole days (default 28, max 480). The window ends two days back, where Search Console's data is final." },
         dimension: { type: "string", enum: ["query", "page"], description: "Group rows by search query (default) or by page URL" },
-        page: { type: "string", description: "Optional: restrict to one page — full URL or path substring (e.g. /pricing). Combine with dimension=query to see that page's queries." },
+        page: { type: "string", description: "Optional: one page. A full URL or a path (e.g. /pricing) matches that page alone; a fragment matches every page containing it. With dimension=query (the default) returns the queries that drive this page; with dimension=page returns the matching page(s). Day-by-day rows for a page's queries cover 28 days; a longer window is answered from the stored 90-day summary." },
         limit: { type: "number", description: "Max rows to return (default 50, max 500)" },
       },
       required: ["site"],
     },
     handler: async (userId, args) => {
       const site = await resolveSite(userId, args.site);
-      const since = sinceDate(args.days, 28);
-      const dim = args.dimension === "page" ? "url" : "query";
+      const days = clampDays(args.days, 28, 480);
+      const byPage = args.dimension === "page";
       const take = lim(args.limit, 50, 500);
-      const pageFilter = String(args.page ?? "").trim();
-      const where: { siteId: string; date: { gte: Date }; url?: { contains: string } } = { siteId: site.id, date: { gte: since } };
-      if (pageFilter) where.url = { contains: pageFilter };
+      const wanted = String(args.page ?? "").trim();
+      const notes: string[] = [];
+      let w = lastDaysWindow(days);
 
-      const totals = await prisma.dailyMetric.aggregate({
-        where,
-        _sum: { clicks: true, impressions: true },
-        _avg: { position: true },
-      });
-      const rows = await prisma.dailyMetric.groupBy({
-        by: [dim],
-        // The computed `[dim]` key widens the literal to a string index signature, which no longer
-        // matches the aggregate's own where type — the object itself is exactly `where` plus the
-        // group-by column filter, so the cast only narrows the widened literal back.
-        where: { ...where, [dim]: { not: "" } } as typeof where,
-        _sum: { clicks: true, impressions: true },
-        _avg: { ctr: true, position: true },
-        orderBy: { _sum: { clicks: "desc" } },
-        take,
-      });
-      const clicks = totals._sum.clicks ?? 0;
-      const impressions = totals._sum.impressions ?? 0;
+      // Pages and totals always come from the per-page day rows; a `page` argument first
+      // narrows them to that page.
+      const readScopedPages = async (): Promise<PageSum[]> =>
+        byClicks(foldPages(scopeToPage(await readPages(site.id, w, wanted || undefined), wanted), site.url));
+
+      // One page's queries live in the query×page rows: day by day for 28 days, and as one
+      // 90-day summary beyond that — which answers only for its own window.
+      let pageQueries: QuerySum[] = [];
+      if (wanted && !byPage) {
+        const source = pageQuerySource(w, days <= QUERY_PAGE_DAILY_DAYS ? await pageQueryHistoryBounds(site.id) : null);
+        if (source === "daily") {
+          pageQueries = await readPageQueriesDaily(site.id, w, wanted);
+        } else {
+          // Only a summary that has the page answers in its window; a page the summary has
+          // never seen keeps the window that was asked for and is reported as empty there.
+          const summary = await readSummaryQueries(site.id, wanted);
+          if (summary?.rows.length) {
+            w = summary.window;
+            pageQueries = summary.rows;
+            notes.push(summaryNote(`the queries of "${wanted}"`, w, days));
+          }
+        }
+      }
+
+      let pages: PageSum[] = [];
+      let queries: QuerySum[] = pageQueries;
+      let totals: MetricSum;
+      if (wanted) {
+        pages = await readScopedPages();
+        totals = sumOf(pages);
+        if (!pages.length) notes.push(noPageNote(wanted, w));
+      } else if (byPage) {
+        pages = await readScopedPages();
+        totals = await readRollup(site.id, w);
+      } else {
+        // The site's queries come from the per-day query history when it covers the window,
+        // and from the 90-day summary when it does not (see queryHistoryCovers).
+        if (await queryHistoryCovers(site.id, site.queryHistoryFrom, w)) queries = await readQueries(site.id, w);
+        if (!queries.length) {
+          const summary = await readSummaryQueries(site.id);
+          if (summary) {
+            w = summary.window;
+            queries = summary.rows;
+            notes.push(summaryNote("this site's queries", w, days));
+          } else {
+            notes.push(noQueryRowsNote());
+          }
+        }
+        totals = await readRollup(site.id, w);
+      }
+
+      notes.push(...storedFromNote(await firstStoredDay(site.id), w));
+
+      const key = byPage ? "page" : "query";
+      const rows = (byPage ? pages : queries).slice(0, take).map((r) => ({
+        [key]: byPage ? (r as PageSum).url : (r as QuerySum).query,
+        ...toMetrics(r),
+      }));
       return {
         site: site.url,
-        days: Math.round((Date.now() - since.getTime()) / 86_400_000),
-        totals: { clicks, impressions, ctrPercent: impressions ? pct(clicks / impressions) : 0, avgPosition: r1(totals._avg.position ?? 0) },
-        rows: rows.map(r => ({
-          [dim === "url" ? "page" : "query"]: r[dim],
-          clicks: r._sum.clicks ?? 0,
-          impressions: r._sum.impressions ?? 0,
-          ctrPercent: pct(r._avg.ctr ?? 0),
-          avgPosition: r1(r._avg.position ?? 0),
-        })),
+        window: w,
+        days: w.days,
+        totals: toMetrics(totals),
+        rows,
+        ...(notes.length ? { note: notes.join(" ") } : {}),
       };
     },
   },
-
   {
     name: "get_striking_distance",
     cost: "local",
@@ -471,12 +518,12 @@ const CORE_TOOLS: McpTool[] = [
     name: "compare_periods",
     cost: "local",
     description:
-      "Period-over-period comparison from the local metrics store: current window vs the equally-sized previous window, grouped by query or page. Returns overall deltas plus the biggest winners, losers, new entries, and lost entries — answers \"which queries improved/declined vs last month?\" without any external API call.",
+      "Period-over-period comparison from the local metrics store: the last N days vs the equally long period right before it, grouped by query or page — both windows whole days, ending two days back where Search Console's numbers are final. Returns the site's totals for both periods plus the biggest winners, losers, new entries, and lost entries — answers which queries or pages improved or declined against the previous period, without any external API call. Queries are compared from the per-day query history; when it does not reach back over both periods yet, the answer says so (`available: false`) instead of reading missing days as a drop.",
     inputSchema: {
       type: "object",
       properties: {
         site: siteArg,
-        days: { type: "number", description: "Window length in days; compares the last N days vs the N days before that (default 28, max 240)" },
+        days: { type: "number", description: "Length of each period in whole days; the last N days vs the N days before that (default 28, max 240). The current period ends two days back." },
         dimension: { type: "string", enum: ["query", "page"], description: "Compare by search query (default) or by page URL" },
         limit: { type: "number", description: "Max rows per list — winners/losers/new/lost (default 15, max 50)" },
       },
@@ -484,56 +531,70 @@ const CORE_TOOLS: McpTool[] = [
     },
     handler: async (userId, args) => {
       const site = await resolveSite(userId, args.site);
-      const days = Math.min(240, Math.max(1, parseInt(String(args.days ?? 28), 10) || 28));
-      const dim = args.dimension === "page" ? "url" : "query";
+      const days = clampDays(args.days, 28, 240);
+      const byPage = args.dimension === "page";
       const take = lim(args.limit, 15, 50);
-      const now = new Date();
-      const curStart = new Date(now); curStart.setDate(curStart.getDate() - days);
-      const prevStart = new Date(now); prevStart.setDate(prevStart.getDate() - days * 2);
+      const curr = lastDaysWindow(days);
+      const prev = previousDayWindow(curr);
+      const notes: string[] = [];
 
-      const agg = (gte: Date, lt: Date) => prisma.dailyMetric.groupBy({
-        by: [dim],
-        // Same computed-key widening as get_search_performance — cast only narrows the literal back.
-        where: { siteId: site.id, date: { gte, lt }, [dim]: { not: "" } } as { siteId: string; date: { gte: Date; lt: Date } },
-        _sum: { clicks: true, impressions: true },
-        _avg: { position: true },
-      });
-      const [cur, prev] = await Promise.all([agg(curStart, now), agg(prevStart, curStart)]);
+      // Pages come from the per-page day rows, queries from the per-day query history. A
+      // window the history does not cover is not compared: a missing day would read as a drop.
+      const covered = byPage ? true : await queryHistoryCovers(site.id, site.queryHistoryFrom, prev) && await queryHistoryCovers(site.id, site.queryHistoryFrom, curr);
+      if (!byPage && !covered) {
+        notes.push(`The per-day query history for this site does not cover ${prev.from} to ${curr.to} yet (it is still backfilling, the sync has not run since, or the table is not created yet — an update runs \u0060npx prisma db push\u0060). Compare fewer days, or use dimension=page.`);
+      }
 
-      type Row = { key: string; clicks: number; impressions: number; position: number };
-      type AggRow = Awaited<ReturnType<typeof agg>>[number];
-      const toMap = (rows: AggRow[]): Map<string, Row> => new Map(rows.map(r => [r[dim], {
-        key: r[dim], clicks: r._sum.clicks ?? 0, impressions: r._sum.impressions ?? 0, position: r1(r._avg.position ?? 0),
-      }]));
-      const curMap = toMap(cur), prevMap = toMap(prev);
+      type Row = MetricSum & { key: string };
+      const read = async (w: DayWindow): Promise<Map<string, Row>> => {
+        const rows: Row[] = byPage
+          ? foldPages(await readPages(site.id, w), site.url).map((r) => ({ ...r, key: r.url }))
+          : covered
+            ? (await readQueries(site.id, w)).map((r) => ({ ...r, key: r.query }))
+            : [];
+        return new Map(rows.map((r) => [r.key, r]));
+      };
+      const [curMap, prevMap] = await Promise.all([read(curr), read(prev)]);
 
       const joined: { key: string; clicksDelta: number; cur?: Row; prev?: Row }[] = [];
       for (const [key, c] of curMap) joined.push({ key, cur: c, prev: prevMap.get(key), clicksDelta: c.clicks - (prevMap.get(key)?.clicks ?? 0) });
       for (const [key, p] of prevMap) if (!curMap.has(key)) joined.push({ key, prev: p, clicksDelta: -p.clicks });
 
-      const fmt = (j: typeof joined[number]) => ({
-        [dim === "url" ? "page" : "query"]: j.key,
+      const fmt = (j: (typeof joined)[number]) => ({
+        [byPage ? "page" : "query"]: j.key,
         clicks: { current: j.cur?.clicks ?? 0, previous: j.prev?.clicks ?? 0, delta: j.clicksDelta },
         impressions: { current: j.cur?.impressions ?? 0, previous: j.prev?.impressions ?? 0 },
-        avgPosition: { current: j.cur?.position ?? null, previous: j.prev?.position ?? null },
+        avgPosition: { current: j.cur ? avgPosition(j.cur) : null, previous: j.prev ? avgPosition(j.prev) : null },
       });
+      const list = (pick: (j: (typeof joined)[number]) => boolean, dir: "desc" | "asc") =>
+        joined.filter(pick).sort((a, b) => dir === "desc" ? b.clicksDelta - a.clicksDelta : a.clicksDelta - b.clicksDelta).slice(0, take).map(fmt);
 
-      const sum = (m: Map<string, Row>, f: keyof Row) => [...m.values()].reduce((s, r) => s + (r[f] as number), 0);
+      const [curTotals, prevTotals] = await Promise.all([readRollup(site.id, curr), readRollup(site.id, prev)]);
+      notes.push(...storedFromNote(await firstStoredDay(site.id), prev, "previous period"));
+
       return {
         site: site.url,
-        window: { days, currentFrom: curStart.toISOString().slice(0, 10), previousFrom: prevStart.toISOString().slice(0, 10) },
-        totals: {
-          clicks: { current: sum(curMap, "clicks"), previous: sum(prevMap, "clicks") },
-          impressions: { current: sum(curMap, "impressions"), previous: sum(prevMap, "impressions") },
+        window: {
+          days,
+          currentFrom: curr.from,
+          currentTo: curr.to,
+          previousFrom: prev.from,
+          previousTo: prev.to,
         },
-        winners: joined.filter(j => j.cur && j.prev && j.clicksDelta > 0).sort((a, b) => b.clicksDelta - a.clicksDelta).slice(0, take).map(fmt),
-        losers: joined.filter(j => j.cur && j.prev && j.clicksDelta < 0).sort((a, b) => a.clicksDelta - b.clicksDelta).slice(0, take).map(fmt),
-        new: joined.filter(j => j.cur && !j.prev).sort((a, b) => b.clicksDelta - a.clicksDelta).slice(0, take).map(fmt),
-        lost: joined.filter(j => !j.cur && j.prev).sort((a, b) => a.clicksDelta - b.clicksDelta).slice(0, take).map(fmt),
+        available: byPage || covered,
+        totals: {
+          clicks: { current: curTotals.clicks, previous: prevTotals.clicks, delta: curTotals.clicks - prevTotals.clicks },
+          impressions: { current: curTotals.impressions, previous: prevTotals.impressions, delta: curTotals.impressions - prevTotals.impressions },
+          avgPosition: { current: avgPosition(curTotals), previous: avgPosition(prevTotals) },
+        },
+        winners: list((j) => Boolean(j.cur && j.prev) && j.clicksDelta > 0, "desc"),
+        losers: list((j) => Boolean(j.cur && j.prev) && j.clicksDelta < 0, "asc"),
+        new: list((j) => Boolean(j.cur) && !j.prev, "desc"),
+        lost: list((j) => !j.cur && Boolean(j.prev), "asc"),
+        ...(notes.length ? { note: notes.join(" ") } : {}),
       };
     },
   },
-
   {
     name: "query_gsc_live",
     cost: "quota",
@@ -734,8 +795,11 @@ const CORE_TOOLS: McpTool[] = [
   {
     name: "execute_sql_query",
     cost: "local",
+    // Free-form SQL over the whole database is the owner's tool: a member's role is meant to bound
+    // what they can see, and no query filter is a tight enough fence for that.
+    capability: "manageSecrets",
     description:
-      "Run a custom read-only SELECT (or WITH…SELECT) query over the local database — for cohorts, cross-table joins, and aggregations the standard tools don't cover. Available tables: Site, DailyMetric, TrackedKeyword, RankCheck, TrackedQuestion, AeoCheck, Backlink, SitemapUrl, PageInspection, PageInspectionHistory, SiteHealth, SiteAudit, SiteAuditPage, LinkWatchBrand, LinkMention, DrCache, AlertEvent, Digest, ContentGroup, TopicCluster; sqlite_master (SQLite) or information_schema (MySQL) for schema discovery. Credential tables (User, Account, Session) are blocked, the connection is read-only, and results are capped at 500 rows.",
+      "Owner only. Run a custom read-only SELECT (or WITH…SELECT) query over the local database — for cohorts, cross-table joins, and aggregations the standard tools don't cover. Useful tables: Site, DailyMetric, TrackedKeyword, RankCheck, TrackedQuestion, AeoCheck, Backlink, SitemapUrl, PageInspection, PageInspectionHistory, SiteHealth, SiteAudit, SiteAuditPage, LinkWatchBrand, LinkMention, DrCache, AlertEvent, Digest, ContentGroup, TopicCluster; sqlite_master (SQLite) or information_schema (MySQL) for schema discovery. Credentials are not readable: tables such as User, Account, Session, Membership, InstanceSetting, BlogConnection and DropProxy are refused, and so is any column that holds a token, key, password or similar — name columns explicitly instead of SELECT * on tables that have one (e.g. Site). The connection is read-only and results are capped at 500 rows.",
     inputSchema: {
       type: "object",
       properties: {
@@ -746,29 +810,24 @@ const CORE_TOOLS: McpTool[] = [
     handler: async (userId, args) => {
       const sql = String(args.sql ?? "").trim().replace(/;+\s*$/, "");
       if (!sql) throw new Error("Missing required argument: sql");
-      if (!/^(select|with)\b/i.test(sql)) throw new Error("Only SELECT (or WITH…SELECT) queries are allowed.");
-
-      // Keyword screening runs on the query with string literals blanked out, so a
-      // legitimate `WHERE query LIKE '%delete user%'` is not a false positive.
-      const stripped = sql.replace(/'(?:[^']|'')*'/g, "''");
-      const banned = stripped.match(/\b(User|Account|Session|VerificationToken|attach|detach|pragma|vacuum|reindex|load_extension|insert|update|delete|drop|alter|create|replace)\b/i);
-      if (banned) {
-        throw new Error(`Blocked keyword/table: "${banned[0]}". Credential tables (User/Account/Session) and write operations are not accessible through this tool.`);
-      }
 
       const url = process.env.DATABASE_URL || "";
       const isMysql = /^(mysql|mariadb):/i.test(url);
+      // Layer 1 (both engines): the text. See src/lib/mcp/sqlGuard.ts for all three layers.
+      const refused = screenSqlText(sql, isMysql ? "mysql" : "sqlite");
+      if (refused) throw new Error(refused);
       let rows: Record<string, unknown>[];
 
       if (isMysql) {
         // On MySQL there is no local file to open read-only, so the SQLite path below does not
         // apply. The query runs through the same `rawQuery` the rest of the app uses, which means
         // portableSql rewrites `"identifier"` to backticks — so an agent writing the SQLite-style
-        // `FROM "User"` it sees everywhere else in this tool's output still works, and a query
+        // `FROM "Site"` it sees everywhere else in this tool's output still works, and a query
         // already using backticks is left untouched (portableSql only touches double quotes).
-        // The keyword screen above is the only write-guard on this branch: a MySQL account separate
-        // from the app's (e.g. a SELECT-only grant) would be a stronger one, but that is a
-        // deployment choice, not something the code can enforce on a connection it did not open.
+        // The text screen and the result filter are the guards on this branch: a MySQL account
+        // separate from the app's (e.g. a SELECT-only grant on the app schema) would be a stronger
+        // one, but that is a deployment choice, not something the code can enforce on a connection
+        // it did not open.
         rows = await rawQuery<Record<string, unknown>[]>(sql);
       } else {
         // True read-only enforcement on SQLite: a separate connection opened with the
@@ -798,12 +857,16 @@ const CORE_TOOLS: McpTool[] = [
         // @ts-expect-error -- no declaration file for better-sqlite3
         const { default: Database } = (await import(/* turbopackIgnore: true */ "better-sqlite3")) as {
           default: new (path: string, options: { readonly: true; fileMustExist: true }) => {
-            prepare(sql: string): { reader: boolean; all(): Record<string, unknown>[] };
+            prepare(sql: string): { reader: boolean; all(...params: unknown[]): Record<string, unknown>[] };
             close(): void;
           };
         };
         const db = new Database(dbPath, { readonly: true, fileMustExist: true });
         try {
+          // Layer 2: compile with EXPLAIN and refuse any secret table, index or column the query
+          // would touch — including through views, CTEs and SELECT *.
+          const planRefused = checkSqlitePlan(db, sql);
+          if (planRefused) throw new Error(planRefused);
           const stmt = db.prepare(sql);
           if (!stmt.reader) throw new Error("Query does not return rows — only SELECT queries are allowed.");
           rows = stmt.all();
@@ -817,7 +880,8 @@ const CORE_TOOLS: McpTool[] = [
       // cross-user rows out when userId/siteId columns are present in the result).
       const userSites = await prisma.site.findMany({ where: { userId }, select: { id: true } });
       const allowedSiteIds = new Set(userSites.map(s => s.id));
-      const filtered = rows.filter(row =>
+      // Layer 3: drop any result key that looks like a secret, whatever produced it.
+      const filtered = stripSecretKeys(rows).filter(row =>
         (row.userId === undefined || row.userId === userId) &&
         (row.siteId === undefined || allowedSiteIds.has(row.siteId as string)));
 
@@ -828,7 +892,7 @@ const CORE_TOOLS: McpTool[] = [
 
 // The single registry the route handler sees. Order matters only for readability in
 // tools/list — agents pick by name, and get_capabilities groups them by cost.
-export const MCP_TOOLS: McpTool[] = [...CORE_TOOLS, ...DATA_TOOLS, ...METRICS_TOOLS, ...DEMAND_TOOLS, ...OPTIMIZE_TOOLS, ...OUTREACH_TOOLS, ...SOURCE_AUDIT_TOOLS, ...DROPS_TOOLS, ...PBN_TOOLS, ...SERPMON_TOOLS, ...META_TOOLS, ...UPTIME_TOOLS, ...INDEX_TOOLS, ...MENTIONS_TOOLS, ...VISIBILITY_TOOLS, ...FOOTPRINT_TOOLS, ...BACKLINK_TOX_TOOLS, ...LOCAL_TOOLS, ...TRENDS_TOOLS, ...PLAGIARISM_TOOLS, ...REPORTS_TOOLS, ...LEADS_TOOLS, ...CONTEXT_TOOLS, ...PUBLISH_TOOLS, ...LOGS_TOOLS];
+export const MCP_TOOLS: McpTool[] = [...CORE_TOOLS, ...DATA_TOOLS, ...METRICS_TOOLS, ...DEMAND_TOOLS, ...OPTIMIZE_TOOLS, ...OUTREACH_TOOLS, ...SOURCE_AUDIT_TOOLS, ...DROPS_TOOLS, ...PBN_TOOLS, ...SERPMON_TOOLS, ...SERP_CAPTURE_TOOLS, ...META_TOOLS, ...UPTIME_TOOLS, ...CHAINS_TOOLS, ...INDEX_TOOLS, ...MENTIONS_TOOLS, ...VISIBILITY_TOOLS, ...FOOTPRINT_TOOLS, ...BACKLINK_TOX_TOOLS, ...LOCAL_TOOLS, ...TRENDS_TOOLS, ...PLAGIARISM_TOOLS, ...REPORTS_TOOLS, ...LEADS_TOOLS, ...CONTEXT_TOOLS, ...PUBLISH_TOOLS, ...LOGS_TOOLS, ...AI_READY_TOOLS];
 
 // A duplicate name would silently shadow a tool in findTool, and the failure would look
 // like "that tool ignores half its arguments" rather than "there are two of them".

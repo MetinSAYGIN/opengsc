@@ -9,6 +9,8 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, Download, Loader2 } from "lucide-react";
 import { useLanguage } from "@/lib/i18n/LanguageProvider";
+import RankFoundAt from "@/components/RankFoundAt";
+import AssistantAskButton from "@/components/assistant/AssistantAskButton";
 import type { DigestData } from "@/lib/digest";
 
 // The engine tab now reuses the full engine portfolio (per-site summary with period-over-period
@@ -104,7 +106,13 @@ export default function DigestView({ data, engines, fetchEngine }: {
             {data.showDelta && !data.period.allTime && <span style={{ opacity: 0.7 }}> · vs {data.period.prevFrom} — {data.period.prevTo}</span>}
           </div>
         </div>
-        <div style={{ fontSize: "11px", color: "var(--color-text-secondary)", fontStyle: "italic" }}>{t("digestRenderedNote")}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <AssistantAskButton
+            promptKey="asstPromptDigest" labelKey="asstChipDigest"
+            style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "4px 9px", borderRadius: 7, border: "1px solid var(--color-border)", background: "var(--color-card)", color: "var(--color-accent-blue)", fontSize: 11, fontWeight: 600, cursor: "pointer" }}
+          />
+          <div style={{ fontSize: "11px", color: "var(--color-text-secondary)", fontStyle: "italic" }}>{t("digestRenderedNote")}</div>
+        </div>
       </div>
 
       {/* Engine tabs */}
@@ -220,8 +228,15 @@ export default function DigestView({ data, engines, fetchEngine }: {
             csv={() => downloadCsv("digest-rank-moves.csv", [t("digestColKeyword"), "from", "to"], data.rankMoves.map(m => [m.keyword, m.from, m.to]))}>
             {limit => data.rankMoves.slice(0, limit).map((m, i) => (
               <tr key={i} style={{ borderTop: "1px solid var(--color-border)" }}>
-                <td style={{ padding: "6px 14px", color: "var(--color-text-primary)", maxWidth: "340px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.d > 0 ? "▲" : "▼"} {m.keyword}</td>
-                <td style={{ ...td, color: m.d > 0 ? "#10B981" : "#EF4444", fontWeight: 600 }}>{m.from} → {m.to}</td>
+                <td style={{ padding: "6px 14px", color: "var(--color-text-primary)", maxWidth: "340px" }}>
+                  <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.d > 0 ? "▲" : "▼"} {m.keyword}</div>
+                  {"foundAt" in m && (
+                    <div style={{ marginTop: 4, whiteSpace: "normal", overflow: "visible" }}>
+                      <RankFoundAt at={m.foundAt} />
+                    </div>
+                  )}
+                </td>
+                <td style={{ ...td, color: m.d > 0 ? "#10B981" : "#EF4444", fontWeight: 600, whiteSpace: "nowrap" }}>{m.from} → {m.to}</td>
               </tr>
             ))}
           </Section>

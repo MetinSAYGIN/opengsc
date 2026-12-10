@@ -30,8 +30,16 @@ web UI both read it for free.
 
 ## 1. Generate a token
 
-**Settings → Integrations → Generate token.** The token (`ogsc_…`) grants read access to all
-your OpenGSC data — treat it like a password; you can rotate or revoke it on the same page.
+**Settings → Integrations → Generate token.** The token (`ogsc_…`) grants access to all your
+OpenGSC data — treat it like a password; you can rotate or revoke it on the same page.
+
+It is shown **once**, when you create it: the server keeps only a hash, and the page afterwards
+shows just its beginning (`ogsc_1a2b3c4…`) with when and from which address it was last used.
+Lost it? Rotate it. You get a notification (Telegram, Slack, e-mail… whatever channels are on)
+when a token is used from an address it has never been used from before.
+
+Sent in an `Authorization: Bearer` header the token can do everything your role allows. Sent in
+a URL (`?token=`) it only reads and runs free actions — see Claude Desktop below.
 
 ## 2. Connect your client
 
@@ -44,11 +52,15 @@ claude mcp add --transport http opengsc https://your-domain.com/api/mcp \
   --header "Authorization: Bearer ogsc_YOUR_TOKEN"
 ```
 
-**Claude Desktop** — Settings → Connectors → *Add custom connector*, and paste the token into
-the **URL**:
+**Claude Desktop** — its connector dialog only takes a URL, so the token has to travel in it.
+Do not use your main token for that: create a **connector link** in Settings → API & MCP →
+*Connector links*. A link is a separate token made for one client: it reads and runs free
+actions, and you tick *Allow changes* and/or *Allow publishing and spending* only if this client
+needs them. Each link can be revoked on its own. Then Settings → Connectors → *Add custom
+connector*, and paste the link as the **URL**:
 
 ```text
-https://your-domain.com/api/mcp?token=ogsc_YOUR_TOKEN
+https://your-domain.com/api/mcp?token=ogsc_link_…
 ```
 
 Leave **Advanced settings** empty. Those two fields are *OAuth Client ID* and *OAuth Client
@@ -57,10 +69,11 @@ token pasted there is read as an OAuth client id, does nothing, and the connecto
 without explaining why. That is the single most common reason this does not connect. Claude
 Code, Cursor and Codex all send headers properly; only the Desktop dialog is limited.
 
-The trade-off of a token in a URL is that it appears in your nginx access log and in whatever
-stores the connector config, where a header would not. Over HTTPS it is encrypted in transit
-like any other part of the request, and you can rotate it from Settings at any time. If you
-would rather keep it out of the URL, use the `mcp-remote` bridge instead — Settings →
+Why the limits: a URL is the credential that ends up in access logs, browser history,
+connector configs, screenshots and support chats. A leaked read-only link exposes data; a
+leaked unrestricted one could publish to your WordPress sites and spend your AI credits. The
+main token still works in a URL — but only for reading and free actions; a tool that needs more
+answers with an error that says so. If you would rather keep any token out of the URL, use the `mcp-remote` bridge instead — Settings →
 Developer → *Edit Config*, then restart Claude Desktop (needs Node.js installed):
 
 ```json
@@ -114,8 +127,8 @@ paid tools. A suspended member's token stops working on the next call.
 |---|---|
 | `get_capabilities` | Instance overview: tool list by cost tier, data freshness, which modules have data — call first |
 | `list_sites` | Every connected site across all Google accounts |
-| `get_search_performance` | GSC totals + top queries/pages for a date window; `page` param scopes to one page |
-| `compare_periods` | Period-over-period deltas: winners, losers, new & lost queries/pages |
+| `get_search_performance` | Web-search totals + top queries/pages over a window of whole days ending two days back (where Search Console is final); `page` scopes to one page — its queries, or the matching pages. Every answer carries its `window`; when the day-by-day rows do not reach that far back, the answer is the stored 90-day summary and `note` says so |
+| `compare_periods` | The last N days vs the N days before, both ending two days back: site totals with deltas, plus winners, losers, new & lost queries/pages. Queries come from the per-day history; when it does not cover both periods yet the answer is `available: false` with the reason |
 | `get_striking_distance` | Query + page pairs at positions 4–20 with impressions, for one site or `all`, sorted by estimated extra clicks at #3 — fastest wins |
 | `get_cannibalization` | Exact-query conflicts by default (one site or `all`); `mode=related` adds deterministic related-intent clusters, page roles, winner changes from the last 28 days of per-day data, and review-only actions |
 | `get_content_decay` | Every page trending down over two equal complete windows (56 or 14 days); Lost = traffic gone to zero, Critical past −25%, Warning past −5% |
@@ -199,15 +212,20 @@ refuse to run without `confirm: true`, price stated up front.
 |---|---|
 | `get_site_health` | SSL / Safe Browsing / VirusTotal / Core Web Vitals snapshot |
 | `get_uptime` | Uptime status of every site, or one site's full summary (latency, incidents, uptime %) |
+| `list_chains` | Chains — groups of domains of one network slot that replace each other — from Search Console data: members, which have no GSC site, switches recorded in the window, web-search metrics for the window and the one before, sites in no chain, daily-clicks suggestions (a guess) |
+| `get_chain` | One chain by id, name or any member domain (or `unchained`), from Search Console data: per-site metrics with Δ%, a stacked per-day series, and moves linked by hand with their recovery |
+| `get_chain_traffic` | Hourly traffic of every chain and domain from your own Rybbit (24 h / 48 h / 7 d), stacked by chain or domain, optionally only search + AI traffic, with the switch counters. Calls your Rybbit over HTTP (`net`) |
+| `list_chain_switches` | Switches (a domain lost its share of traffic, another picked it up) and drops (nobody did) the hourly detector recorded over 30 days |
 | `get_server_logs` | Imported server access logs: verified search-engine and AI crawler activity, Googlebot per day, most crawled paths and errors |
 | `get_indexing_status` | Sitemap index-status counts + recent URL inspections (cached) |
 | `get_index_coverage` | Index coverage by day, not-indexed reasons, recent traffic losses and the Google URL Inspection quota state |
 | `get_site_audit` | Latest built-in-crawler audit: health score, issues, affected URLs |
+| `get_ai_readiness` | AI Readiness report: 0–100 score/grade, AI-crawler access (robots, llms.txt, User-Agent parity probe), Common Crawl presence by month, web-graph authority |
 | `get_clarity` | Microsoft Clarity behaviour data: dead clicks, rage clicks, scroll depth |
 | `get_indexer_stats` | Private indexer network: per-domain verified bot hits, 304 rate, never-crawled domains |
 | `get_alerts` | Alerts that actually fired: rank drops, traffic drops, SSL expiry, low audit scores |
 | `get_digests` | Previously generated portfolio digests |
-| `execute_sql_query` | An arbitrary read-only SELECT against the local SQLite tables (advanced analysis) |
+| `execute_sql_query` | An arbitrary read-only SELECT against the local SQLite tables (advanced analysis). Owner's token only; credential tables and token/key/password columns are refused |
 
 ### Content optimization
 
@@ -216,6 +234,7 @@ refuse to run without `confirm: true`, price stated up front.
 | `get_optimization_brief` | net | **Start here.** Everything known about one URL in one call: its queries, striking-distance keywords, CTR gaps, decay trend, cannibalization conflicts, audit issues and live content |
 | `fetch_page_content` | net | Any URL as clean article Markdown, boilerplate stripped |
 | `analyze_text` | local | Deterministic check of a draft: uniqueness, invented/dropped numbers and identifiers, heading-structure match, machine tells. No model called |
+| `analyze_originality` | local | Originality of a page against its template siblings: new 3-word phrasing, new facts per 1000 words, table / unique subheadings / unique anchors, closest-sibling similarity, 0–100 score and band. Optional `facts` → a rewrite instruction that may add only those. No model called |
 | `fit_meta` | local (**paid** with `allow_llm: true`, needs `confirm`) | Fits title/description into the audit band: deterministic trim/pick first, up to 2 AI repair calls only when asked for |
 | `get_generations` | local | The SEO Tools history — what has already been written, so you extend instead of duplicating |
 | `get_generation_job` | local | Poll a background generation job |

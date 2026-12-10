@@ -1,10 +1,12 @@
 // Core SEO generation logic, factored out of the API routes so it can be reused by both
 // the synchronous routes and the background-job runner. No HTTP / auth here — pure work.
 
+import { DEFAULT_AI_PROVIDER, aiConfigReady } from "@/lib/providerDefaults";
 import { fetchLLM, fetchLLMDetailed, contentTokens, isLengthCut, CONTENT_TOKENS_RETRY_MAX } from "@/lib/llm";
 import { stripModelScratch } from "@/lib/seo/textMetrics";
 import { judgeArticle, judgeOutline } from "@/lib/seo/judge";
 import { runSerp, heuristicIntent, heuristicSiteType } from "@/lib/seo/serp";
+import { serpConfigReady } from "@/lib/seo/serpReadiness";
 import { enrichKeywords, type KwSource } from "@/lib/seo/keywordSource";
 import { scrapeMany, type ScrapedPage } from "@/lib/seo/scrape";
 import type { EditorialPolicy } from "@/lib/seo/policy";
@@ -688,12 +690,16 @@ export async function genOutline(b: GenBody): Promise<GenResult> {
   // Mutable, because the head call may fall back to another provider (see below) and every
   // later pass — scrub, expand, localize, enrich — must follow it rather than keep hammering
   // the one that just failed.
-  let provider = String(b.aiProvider ?? "anthropic");
+  let provider = String(b.aiProvider ?? DEFAULT_AI_PROVIDER);
   let apiKey = String(b.aiApiKey ?? "");
-  if (!apiKey) return { ok: false, error: "no_ai_key" };
+  // Ollama is the one provider that can run keyless (a local daemon); every other provider
+  // still needs a key here. Same predicate the browser badge uses, so "ready" cannot disagree.
+  if (!aiConfigReady(provider, apiKey, b.aiBaseUrl ? String(b.aiBaseUrl) : undefined)) {
+    return { ok: false, error: "no_ai_key" };
+  }
 
   const competitors: CompetitorInput[] = Array.isArray(b.competitors) ? b.competitors : [];
-  if (!competitors.length && b.serpKey && b._autoFetched !== true) {
+  if (!competitors.length && serpConfigReady(String(b.serpProvider || "serper"), b.serpKey) && b._autoFetched !== true) {
     return genOutlineAuto({ ...b, _autoFetched: true });
   }
   let model = b.model ? String(b.model) : undefined;
@@ -1484,9 +1490,13 @@ async function enforceVolumeTarget(text: string, targetWc: number, ctx: {
 // ─── Article text ─────────────────────────────────────────────────────────────────
 export async function genText(b: GenBody): Promise<GenResult> {
   if (!b.outline) return { ok: false, error: "no_outline" };
-  const provider = String(b.aiProvider ?? "anthropic");
+  const provider = String(b.aiProvider ?? DEFAULT_AI_PROVIDER);
   const apiKey = String(b.aiApiKey ?? "");
-  if (!apiKey) return { ok: false, error: "no_ai_key" };
+  // Ollama is the one provider that can run keyless (a local daemon); every other provider
+  // still needs a key here. Same predicate the browser badge uses, so "ready" cannot disagree.
+  if (!aiConfigReady(provider, apiKey, b.aiBaseUrl ? String(b.aiBaseUrl) : undefined)) {
+    return { ok: false, error: "no_ai_key" };
+  }
 
   const keyword = String(b.keyword ?? b.outline?.meta?.keyword ?? "");
   // Language falls back to the outline's OWN stamped language (genOutline writes it into meta),
@@ -1497,7 +1507,7 @@ export async function genText(b: GenBody): Promise<GenResult> {
 
   let sources: { title: string; snippet: string; url: string; domain: string }[] = [];
   let effMode: "off" | "facts" | "cited" = sourceMode;
-  if (sourceMode !== "off" && b.serpKey && keyword) {
+  if (sourceMode !== "off" && serpConfigReady(String(b.serpProvider || "serper"), b.serpKey) && keyword) {
     b.__onProgress?.(8, "serp");
     try {
       const serp = await runSerp(String(b.serpProvider || "serper"), String(b.serpKey), keyword, { gl: b.gl, hl: b.hl, num: 10, engine: "google", baseUrl: b.serpBaseUrl ? String(b.serpBaseUrl) : undefined });
@@ -1954,9 +1964,13 @@ export function stripForeignScripts(text: string, language: string): string {
 // ─── Wireframe (Landing-flow block skeleton) ─────────────────────────────────────
 export async function genWireframe(b: GenBody): Promise<GenResult> {
   if (!b.outline) return { ok: false, error: "no_outline" };
-  const provider = String(b.aiProvider ?? "anthropic");
+  const provider = String(b.aiProvider ?? DEFAULT_AI_PROVIDER);
   const apiKey = String(b.aiApiKey ?? "");
-  if (!apiKey) return { ok: false, error: "no_ai_key" };
+  // Ollama is the one provider that can run keyless (a local daemon); every other provider
+  // still needs a key here. Same predicate the browser badge uses, so "ready" cannot disagree.
+  if (!aiConfigReady(provider, apiKey, b.aiBaseUrl ? String(b.aiBaseUrl) : undefined)) {
+    return { ok: false, error: "no_ai_key" };
+  }
   const model = b.model ? String(b.model) : undefined;
   const baseUrl = b.aiBaseUrl ? String(b.aiBaseUrl) : undefined;
 
@@ -2040,9 +2054,13 @@ export async function genAnalysis(b: GenBody): Promise<GenResult> {
   const keyword = String(b.keyword ?? "").trim();
   if (!keyword) return { ok: false, error: "no_keyword" };
   if (!b.targetPage) return { ok: false, error: "no_target_page" };
-  const provider = String(b.aiProvider ?? "anthropic");
+  const provider = String(b.aiProvider ?? DEFAULT_AI_PROVIDER);
   const apiKey = String(b.aiApiKey ?? "");
-  if (!apiKey) return { ok: false, error: "no_ai_key" };
+  // Ollama is the one provider that can run keyless (a local daemon); every other provider
+  // still needs a key here. Same predicate the browser badge uses, so "ready" cannot disagree.
+  if (!aiConfigReady(provider, apiKey, b.aiBaseUrl ? String(b.aiBaseUrl) : undefined)) {
+    return { ok: false, error: "no_ai_key" };
+  }
 
   const competitors: CompetitorInput[] = Array.isArray(b.competitors) ? b.competitors : [];
   const prompt = buildAnalysisPrompt({
@@ -2071,7 +2089,7 @@ export async function genAnalysis(b: GenBody): Promise<GenResult> {
 export async function genOutlineAuto(b: GenBody): Promise<GenResult> {
   const keyword = String(b.keyword ?? "").trim();
   if (!keyword) return { ok: false, error: "no_keyword" };
-  if (!b.serpKey) return { ok: false, error: "no_serp_key" };
+  if (!serpConfigReady(String(b.serpProvider || "serper"), b.serpKey)) return { ok: false, error: "no_serp_key" };
   b.__onProgress?.(8, "serp");
   const serp = await runSerp(String(b.serpProvider || "serper"), String(b.serpKey), keyword, {
     gl: b.gl ?? b.country, hl: b.hl ?? b.language, num: 10, engine: "google",
@@ -2147,7 +2165,7 @@ export async function genCluster(b: GenBody): Promise<GenResult> {
     .map((k) => String(k).trim().toLowerCase()).filter(Boolean))].slice(0, 1000) as string[];
   if (keywords.length < 2) return { ok: false, error: "no_keywords" };
   const serpKey = String(b.serpKey ?? "");
-  if (!serpKey) return { ok: false, error: "no_serp_key" };
+  if (!serpConfigReady(String(b.serpProvider ?? "serper"), serpKey)) return { ok: false, error: "no_serp_key" };
   const provider = String(b.serpProvider ?? "serper");
   const serpBaseUrl = b.serpBaseUrl ? String(b.serpBaseUrl) : undefined;
   const gl = String(b.gl ?? "us"), hl = String(b.hl ?? "en");

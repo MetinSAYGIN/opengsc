@@ -180,6 +180,14 @@ npx prisma db push || fail_and_rollback "prisma db push"
 source scripts/ensure-build-swap.sh
 ensure_build_swap
 
+# nginx is not managed by this script, but the update log is where an owner who only uses the
+# UI will see that their nginx needs a security update (2026-11-18: CVE-2026-123007, HTTP/2 RCE).
+# Read-only and non-fatal: it never touches nginx or its config. See scripts/nginx-safety.sh.
+if [ -f scripts/nginx-safety.sh ]; then
+  source scripts/nginx-safety.sh
+  nginx_security_report || true
+fi
+
 # The build erases .next before writing the new one, so an app left running crash-loops
 # through the entire build window — nginx answers 502 and pm2 burns restarts on a server
 # that cannot start. Stopped first, started after: the window is exactly as long, but it
@@ -197,6 +205,11 @@ APP_STOPPED=1
 # back and starts the app again, so a failed update costs the build window and nothing more.
 rm -rf .next.prev
 if [ -d .next ]; then mv .next .next.prev; fi
+
+# db push does not execute migration SQL. Stop if the historical rank timestamps
+# cannot be restored; starting the UI would show old keywords as never checked.
+echo "[update] backfilling successful rank check times..."
+node scripts/backfill-last-successful-check.mjs || { echo "[update] rank timestamp backfill FAILED"; echo "___OPENGSC_UPDATE_FAIL___"; exit 1; }
 
 echo "[update] npm run build..."
 npm run build || fail_and_rollback "build"

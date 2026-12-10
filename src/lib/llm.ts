@@ -5,7 +5,7 @@
 // used to be written in four places that then aged apart. Anything the user chose arrives as
 // `modelOverride` and wins outright.
 
-import { defaultModelFor } from '@/lib/providerDefaults';
+import { defaultModelFor, isOllamaCloud, ollamaChatModel, ollamaEndpoint, ollamaVisionModel } from '@/lib/providerDefaults';
 // One row per outbound request. The unit that gets logged is the fetch, not the function call:
 // openrouter below fires a second, separately billed request when a route rejects `reasoning`,
 // and a logger sitting at the tail of this function would have recorded one of the two.
@@ -174,12 +174,12 @@ function zaiThinking(provider: string, enableThinking: boolean): { thinking?: { 
  */
 const ZAI_DEFAULT_ROOT = 'https://api.z.ai/api/paas/v4';
 
-function zaiRoot(baseUrl?: string): string {
+export function zaiRoot(baseUrl?: string): string {
   const b = (baseUrl || '').trim().replace(/\/+$/, '');
   return b || ZAI_DEFAULT_ROOT;
 }
 
-function zaiAnthropicShape(baseUrl?: string): boolean {
+export function zaiAnthropicShape(baseUrl?: string): boolean {
   return /\/api\/anthropic$/.test(zaiRoot(baseUrl));
 }
 
@@ -189,7 +189,7 @@ function zaiAnthropicShape(baseUrl?: string): boolean {
  * Claude-CLI convention is the bare host; an SDK-style root already ending in /v1 must not
  * become /v1/v1/messages.
  */
-function anthropicRoot(baseUrl?: string): { root: string; proxied: boolean } {
+export function anthropicRoot(baseUrl?: string): { root: string; proxied: boolean } {
   const b = (baseUrl || '').trim().replace(/\/+$/, '');
   if (!b) return { root: 'https://api.anthropic.com', proxied: false };
   return { root: b.replace(/\/v1$/, ''), proxied: true };
@@ -242,27 +242,105 @@ export function setLLMKeyConcurrency(n: number): void {
 export function getLLMKeyConcurrency(): number { return llmKeyConcurrency; }
 
 const keySlots = new Map<string, { active: number; waiters: (() => void)[] }>();
-function keyOf(provider: string, apiKey: string): string { return `${provider}|${apiKey}`; }
+export function keyOf(provider: string, apiKey: string): string { return `${provider}|${apiKey}`; }
 
-async function acquireKeySlot(key: string): Promise<void> {
+// ── 429 handling shared by every caller of one key ─────────────────────────────
+// A rate limit is a property of the KEY, not of the one request that happened to
+// see it. Without shared state, eight parallel calls each get their own 429, each
+// back off independently and come back together — the burst that tripped the limit
+// repeats on every retry. Two pieces of state fix that:
+//   cooldownUntil — after a 429, NO new attempt on this key starts before it passes
+//   cap/capUntil  — the key's effective concurrency is halved (min 1) for 10 minutes,
+//                   then returns to the configured limit; another 429 halves again.
+// This is what makes the configured "requests per key" safe to set optimistically:
+// the gate shrinks itself to what the provider actually tolerates.
+const RATE_COOLDOWN_DEFAULT_MS = 30_000;
+const RATE_CAP_TTL_MS = 10 * 60_000;
+const keyThrottle = new Map<string, { cooldownUntil: number; cap: number; capUntil: number }>();
+
+function effectiveLimit(key: string): number {
+  const t = keyThrottle.get(key);
+  if (!t || t.capUntil <= Date.now()) return llmKeyConcurrency;
+  return Math.max(1, Math.min(llmKeyConcurrency, t.cap));
+}
+
+/** Record a 429 on a key: shared cooldown + halve its effective concurrency. */
+export function noteRateLimited(provider: string, apiKey: string, waitMs?: number): void {
+  const key = keyOf(provider, apiKey);
+  const now = Date.now();
+  const t = keyThrottle.get(key) ?? { cooldownUntil: 0, cap: llmKeyConcurrency || 8, capUntil: 0 };
+  const current = t.capUntil > now ? t.cap : (llmKeyConcurrency || 8);
+  // Halve from what is actually in flight, not from the nominal limit — eight
+  // configured slots with three busy means three was already too many.
+  const inFlight = keySlots.get(key)?.active ?? current;
+  t.cap = Math.max(1, Math.floor(Math.min(current, Math.max(1, inFlight)) / 2));
+  t.capUntil = now + RATE_CAP_TTL_MS;
+  t.cooldownUntil = Math.max(t.cooldownUntil, now + (waitMs && waitMs > 0 ? waitMs : RATE_COOLDOWN_DEFAULT_MS));
+  keyThrottle.set(key, t);
+  console.error(`[LLM] ${provider} rate-limited — key cooling down ${Math.round((t.cooldownUntil - now) / 1000)}s, concurrency capped at ${t.cap} for 10 min`);
+}
+
+/** Current self-imposed throttle per provider (for status surfaces). Keys are never exposed. */
+export function getLLMThrottleState(): { provider: string; cap: number; cooldownSec: number; capMinutesLeft: number }[] {
+  const now = Date.now();
+  const out: { provider: string; cap: number; cooldownSec: number; capMinutesLeft: number }[] = [];
+  for (const [key, t] of keyThrottle) {
+    if (t.capUntil <= now && t.cooldownUntil <= now) continue;
+    out.push({
+      provider: key.split("|")[0],
+      cap: t.capUntil > now ? t.cap : llmKeyConcurrency,
+      cooldownSec: Math.max(0, Math.round((t.cooldownUntil - now) / 1000)),
+      capMinutesLeft: Math.max(0, Math.round((t.capUntil - now) / 60_000)),
+    });
+  }
+  return out;
+}
+
+async function waitCooldown(key: string): Promise<void> {
+  for (;;) {
+    const until = keyThrottle.get(key)?.cooldownUntil ?? 0;
+    const left = until - Date.now();
+    if (left <= 0) return;
+    // Jitter so the calls released by one cooldown do not land in the same second.
+    await new Promise(r => setTimeout(r, left + Math.floor(Math.random() * 3_000)));
+  }
+}
+
+export async function acquireKeySlot(key: string): Promise<void> {
+  await waitCooldown(key);
   if (llmKeyConcurrency <= 0) return;
   let s = keySlots.get(key);
   if (!s) { s = { active: 0, waiters: [] }; keySlots.set(key, s); }
-  if (s.active < llmKeyConcurrency) { s.active++; return; }
+  if (s.active < effectiveLimit(key)) { s.active++; return; }
   // The slot is transferred by releaseKeySlot WITHOUT an active-- / active++
   // round trip: `active` counts held AND promised slots, so a fresh acquire
   // that races the waiter's microtask still sees a full gate.
   await new Promise<void>(resolve => s!.waiters.push(resolve));
 }
 
-function releaseKeySlot(key: string): void {
+export function releaseKeySlot(key: string): void {
   if (llmKeyConcurrency <= 0) return;
   const s = keySlots.get(key);
   if (!s) return;
-  const next = s.waiters.shift();
-  if (next) { next(); return; } // hand the slot over; active stays as-is
+  // A throttled key hands the slot over only while it is under its reduced cap;
+  // over it, the slot is retired and the waiter keeps waiting for the next one.
+  if (s.active <= effectiveLimit(key)) {
+    const next = s.waiters.shift();
+    if (next) { next(); return; } // hand the slot over; active stays as-is
+  }
   s.active = Math.max(0, s.active - 1);
-  if (s.active === 0) keySlots.delete(key);
+  if (s.active === 0 && !s.waiters.length) keySlots.delete(key);
+}
+
+// A 429 that is NOT a rate limit: the account is out of balance or the plan's
+// quota window is spent (Z.AI 1113 / 1308 / 1310, OpenAI insufficient_quota).
+// Waiting minutes will not fix it; retrying only delays the honest error.
+export function isQuotaExhausted(detail: string | undefined): boolean {
+  if (!detail || !/\b429\b/.test(detail)) return false;
+  return /insufficient|balance|quota|usage limit|\[?(1113|1308|1310)\]?|余额|额度/i.test(detail);
+}
+export function isRateLimited(detail: string | undefined): boolean {
+  return !!detail && /\b429\b/.test(detail) && !isQuotaExhausted(detail);
 }
 
 // Public entry: retries transient failures (429 rate limits, 408/5xx, network drops, timeouts)
@@ -303,7 +381,11 @@ export async function fetchLLMDetailed(
   /** Opt back into Z.AI's thinking mode; off by default because it eats the whole max_tokens budget. */
   enableThinking = false,
 ): Promise<{ text: string | null; error?: string; finishReason?: string }> {
-  const delays = [0, 5_000, 20_000]; // 3 attempts total
+  // 3 attempts for ordinary transient failures; a rate limit gets a longer ladder
+  // (switched to below on the first 429) — 5s and 20s are inside the window that
+  // tripped the limit, so they only burn attempts.
+  let delays = [0, 5_000, 20_000];
+  const RATE_DELAYS = [0, 30_000, 60_000, 120_000, 180_000];
   let lastError: string | undefined;
   // Set from the previous attempt when the response told us how long to wait — a `Retry-After`
   // header, or a gateway 5xx that has already exhausted its own routes. It overrides the generic
@@ -326,6 +408,11 @@ export async function fetchLLMDetailed(
     if (r.text != null) return { text: r.text, finishReason: r.finishReason };
     lastError = r.errorDetail;
     askedWait = r.retryAfterMs;
+    if (isQuotaExhausted(lastError)) return { text: null, error: `${lastError} — quota/balance exhausted, not a rate limit; retrying will not help` };
+    if (isRateLimited(lastError)) {
+      if (delays !== RATE_DELAYS) { delays = RATE_DELAYS; cap = Math.max(cap, RATE_DELAYS.length); }
+      noteRateLimited(provider, apiKey, askedWait ?? delays[Math.min(i + 1, delays.length - 1)]);
+    }
     if (!r.retryable) return { text: null, error: lastError };
     cap = Math.min(cap, attemptCapFor(lastError) ?? delays.length);
     if (i < Math.min(cap, delays.length) - 1) console.error(`[LLM] ${provider} transient failure — retrying (${i + 1}/${Math.min(cap, delays.length) - 1}): ${lastError ?? ""}`);
@@ -333,7 +420,7 @@ export async function fetchLLMDetailed(
   return { text: null, error: lastError };
 }
 
-const retryableStatus = (s: number) => s === 429 || s === 408 || s >= 500;
+export const retryableStatus = (s: number) => s === 429 || s === 408 || s >= 500;
 
 // One tiny call with a short leash, run BEFORE an expensive generation chain starts. A
 // gray-market pool can accept connections and never answer — every step of the chain then
@@ -342,10 +429,31 @@ const retryableStatus = (s: number) => s === 429 || s === 408 || s >= 500;
 // the budget thinking before they answer; 25s is plenty for a trivial prompt on a healthy pool.
 export async function pingProvider(
   provider: string, apiKey: string, model?: string, baseUrl?: string, timeoutMs = 25_000,
-): Promise<{ ok: boolean; error?: string }> {
-  if (!provider || !apiKey) return { ok: false, error: "no provider/key configured" };
-  const r = await fetchLLMOnce("Reply with the single word: ok", provider, apiKey, 2000, model, baseUrl, 0, false, timeoutMs);
-  return r.text != null ? { ok: true } : { ok: false, error: r.errorDetail ?? "no answer" };
+): Promise<{ ok: boolean; error?: string; rateLimited?: boolean }> {
+  // A local Ollama daemon is unauthenticated, so its ping is the one that works without a key —
+  // the same exemption the chat path makes. Without this, a keyless local provider could never be
+  // promoted by pickLiveProvider and every job would fail with "no configured provider to check".
+  if (!provider || (!apiKey && provider !== "ollama")) return { ok: false, error: "no provider/key configured" };
+  // Through the same per-key gate as real calls: a ping that skips the gate is one
+  // extra request on top of a key that is already at its limit — exactly the
+  // request that used to collect the 429 and fail the whole job before it began.
+  const key = keyOf(provider, apiKey);
+  await acquireKeySlot(key);
+  let r: Awaited<ReturnType<typeof fetchLLMOnce>>;
+  try {
+    r = await fetchLLMOnce("Reply with the single word: ok", provider, apiKey, 2000, model, baseUrl, 0, false, timeoutMs);
+  } finally {
+    releaseKeySlot(key);
+  }
+  if (r.text != null) return { ok: true };
+  // A rate limit IS an answer: the provider is up and talking, just busy. The
+  // ping exists to catch dead pools, not busy ones — the pipeline's own calls wait
+  // out the limit through the shared cooldown. Out-of-quota stays a failure.
+  if (isRateLimited(r.errorDetail)) {
+    noteRateLimited(provider, apiKey, r.retryAfterMs);
+    return { ok: true, rateLimited: true };
+  }
+  return { ok: false, error: r.errorDetail ?? "no answer" };
 }
 
 // How long to wait before the next attempt, when the response itself says something useful.
@@ -355,7 +463,7 @@ export async function pingProvider(
 // the penalty. And a gateway 5xx arrives only AFTER that gateway has already failed over between
 // its own upstream routes and spent its own retry, so repeating five seconds later lands on the
 // same broken upstream; waiting longer is what actually gives the route time to come back.
-function retryAfterFrom(res: Response, status: number): number | undefined {
+export function retryAfterFrom(res: Response, status: number): number | undefined {
   const h = res.headers.get("retry-after");
   if (h) {
     const secs = Number(h);
@@ -387,7 +495,7 @@ function attemptCapFor(detail: string | undefined): number | undefined {
 // Best-effort extraction of a short, human-readable reason from a failed provider response —
 // tries the common `{error:{message|type}}` JSON shape used by most providers, else falls back
 // to the raw body (truncated). Prefixed with provider+status so it's unambiguous in job.error.
-function extractErrorDetail(provider: string, status: number, bodyText: string): string {
+export function extractErrorDetail(provider: string, status: number, bodyText: string): string {
   let msg: string = bodyText;
   try {
     const j = JSON.parse(bodyText);
@@ -727,29 +835,43 @@ async function fetchLLMOnce(
         : data?.status;
       text = parseKieOutput(data);
       closeCall(call, data, kieModel);
-    } else if (provider === 'custom') {
+    } else if (provider === 'custom' || provider === 'ollama') {
       // Any OpenAI-compatible endpoint. baseUrl is the API root; we call /chat/completions.
-      const root = (baseUrl || '').replace(/\/+$/, '');
-      if (!root) { console.error('[LLM] custom: no baseUrl'); return { text: null, retryable: false, errorDetail: 'custom: no baseUrl configured' }; }
+      // Ollama rides the same wire format (its OpenAI compatibility layer), with a knowable
+      // default endpoint (the local daemon) and NO key requirement — the daemon accepts
+      // unauthenticated calls, and Ollama Cloud accepts a Bearer key. So Authorization goes
+      // out only when a key exists; an empty key must not become a literal "Bearer " header.
+      // Ollama resolves its endpoint by key presence (Cloud) or falls back to the daemon; every
+      // other provider keeps the plain override/stored-endpoint rule.
+      const root = (provider === 'ollama' ? ollamaEndpoint(apiKey, baseUrl) : (baseUrl || '')).replace(/\/+$/, '');
+      if (!root) { console.error(`[LLM] ${provider}: no baseUrl`); return { text: null, retryable: false, errorDetail: `${provider}: no baseUrl configured` }; }
       const url = /\/chat\/completions$/.test(root) ? root : `${root}/chat/completions`;
       // No invented default here. A custom endpoint is an arbitrary OpenAI-compatible server,
       // and the previous fallback sent it `gpt-4o-mini` — an OpenAI model id to a gateway that
       // may never have heard of OpenAI. The 404 that came back looked like the user's server
       // was broken. Saying "no model configured" points at the actual missing setting.
-      const customModel = modelOverride ?? defaultModelFor('custom');
+      //
+      // Ollama splits by target: Cloud has a fixed catalogue and therefore a knowable default;
+      // a local daemon's catalogue is whatever the operator pulled, so there the answer stays
+      // "pick a model" rather than sending an id the daemon has never seen.
+      const customModel = modelOverride
+        ?? (provider === 'ollama' ? ollamaChatModel(undefined, apiKey, baseUrl) : defaultModelFor(provider));
       if (!customModel) {
-        console.error('[LLM] custom: no model configured');
-        return { text: null, retryable: false, errorDetail: 'custom: no model configured — set one in Settings' };
+        console.error(`[LLM] ${provider}: no model configured`);
+        return { text: null, retryable: false, errorDetail: `${provider}: no model configured — pick one in Settings` };
       }
       const { res, call } = await loggedFetch(url, {
         method: 'POST', signal: sig,
-        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        headers: {
+          ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify({ model: customModel, max_tokens: maxTokens, messages: [{ role: 'user', content: prompt }], ...temp(temperature, customModel) }),
       }, { provider, model: customModel, attempt });
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
-        console.error('[LLM] custom', res.status, bodyText);
-        const detail = extractErrorDetail('custom', res.status, bodyText);
+        console.error(`[LLM] ${provider}`, res.status, bodyText);
+        const detail = extractErrorDetail(provider, res.status, bodyText);
         call.finish({ error: detail, responseBody: bodyText });
         return { text: null, retryable: retryableStatus(res.status), retryAfterMs: retryAfterFrom(res, res.status), errorDetail: detail };
       }
@@ -861,7 +983,7 @@ export async function fetchLLMVision(
       const data = await res.json();
       text = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
       closeCall(call, data, gModel);
-    } else if (provider === 'openai' || provider === 'openrouter' || provider === 'custom' || provider === 'kimi' || provider === 'deepseek' || provider === 'qwen' || provider === 'cheaperinference') {
+    } else if (provider === 'openai' || provider === 'openrouter' || provider === 'custom' || provider === 'ollama' || provider === 'kimi' || provider === 'deepseek' || provider === 'qwen' || provider === 'cheaperinference') {
       const dataUrl = `data:${mimeType};base64,${b64}`;
       const content = [
         { type: 'text', text: prompt },
@@ -881,9 +1003,27 @@ export async function fetchLLMVision(
         url = /\/chat\/completions$/.test(root) ? root : `${root}/chat/completions`;
         tokenParam = 'max_tokens';
       }
+      // Ollama: knowable default endpoint, model must be chosen (its catalogue is whatever the
+      // operator pulled), and a vision call additionally needs a multimodal model — a text-only
+      // pull fails here with the provider's own error, surfaced like any other non-200.
+      if (provider === 'ollama') {
+        // Cloud (keyed) gets its known multimodal default; a local daemon still requires the
+        // user to name a multimodal model it actually has, because its catalogue is unknown.
+        const root = ollamaEndpoint(apiKey, baseUrl).replace(/\/+$/, '');
+        url = /\/chat\/completions$/.test(root) ? root : `${root}/chat/completions`;
+        model = ollamaVisionModel(modelOverride, apiKey, baseUrl);
+        tokenParam = 'max_tokens';
+        if (!model) {
+          console.error(`[LLM vision] ollama: no multimodal model configured for ${isOllamaCloud(root) ? 'Ollama Cloud' : 'the local daemon'}`);
+          return null;
+        }
+      }
       const { res, call } = await loggedFetch(url, {
         method: 'POST', signal: sig,
-        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        headers: {
+          ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
+          'Content-Type': 'application/json',
+        },
         body: JSON.stringify({ model, [tokenParam]: maxTokens, messages: [{ role: 'user', content }] }),
       }, { provider, model });
       if (!res.ok) {

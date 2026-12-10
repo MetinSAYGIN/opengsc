@@ -2,9 +2,10 @@ import { NextResponse } from "next/server";
 import { workspaceUserId } from "@/lib/team/workspace";
 import {
   deleteCandidates, listCandidates, setStarred, setWatched, stageCounts, schemaMissing,
-  setCandidateGroup, dropGroupExists, parseCandidateFilter, markAcquired, EXCLUDE_MAX, type CandidateSortField,
+  setCandidateGroup, dropGroupExists, zoneCounts, ensureAcquiredGroup, candidateGroupCounts, parseCandidateFilter, markAcquired, EXCLUDE_MAX, IDS_MAX, type CandidateSortField,
 } from "@/lib/drops/store";
 import { ensureAsset } from "@/lib/drops/activationStore";
+import { sanitizeAcquiredGroupName } from "@/lib/drops/acquiredGroup";
 
 const SORT_FIELDS: CandidateSortField[] = ["score", "createdAt", "domain", "dr", "refdomains", "snapshots", "checkedAt", "tf"];
 
@@ -30,16 +31,22 @@ export async function GET(req: Request) {
       offset: Number(p.get("offset")) || undefined,
       orderBy: SORT_FIELDS.includes(orderBy as CandidateSortField) ? (orderBy as CandidateSortField) : "score",
       orderDir: p.get("order") === "asc" ? "asc" : "desc",
+      groupFirst: p.get("groupFirst") === "1",
     });
 
     // Counts are for the funnel widget above the table and are not affected by the row filters —
     // they answer "where is the whole list", which is the question the filters exist to narrow.
-    const counts = await stageCounts(userId, p.get("runId") ?? undefined);
+    const [counts, zones, groupCounts] = await Promise.all([
+      stageCounts(userId, p.get("runId") ?? undefined),
+      zoneCounts(userId),
+      // "All groups" sections: rows per group under this filter, "none" = the pile.
+      p.get("groupCounts") === "1" ? candidateGroupCounts(userId, filterFromParams(p)) : Promise.resolve(undefined),
+    ]);
 
-    return NextResponse.json({ ...page, counts });
+    return NextResponse.json({ ...page, counts, zones, ...(groupCounts ? { groupCounts } : {}) });
   } catch (e) {
     if (schemaMissing(e)) {
-      return NextResponse.json({ rows: [], total: 0, limit: 0, offset: 0, counts: {}, notMigrated: true });
+      return NextResponse.json({ rows: [], total: 0, limit: 0, offset: 0, counts: {}, zones: {}, notMigrated: true });
     }
     return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }
@@ -61,9 +68,15 @@ async function bulk(req: Request): Promise<NextResponse> {
     if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
     const body = await req.json().catch(() => ({} as Record<string, unknown>));
+    // No silent truncation: a group checkbox can legitimately post thousands of ids (a folder
+    // selected whole), and a bulk action that quietly skipped part of them is the one failure
+    // mode this route never allows. Past IDS_MAX the request is refused with the cap in hand.
     const ids = Array.isArray(body?.ids)
-      ? body.ids.filter((v: unknown): v is string => typeof v === "string").slice(0, 500)
+      ? body.ids.filter((v: unknown): v is string => typeof v === "string")
       : undefined;
+    if (ids && ids.length > IDS_MAX) {
+      return NextResponse.json({ error: "too_many_ids", max: IDS_MAX }, { status: 400 });
+    }
     const exclude = Array.isArray(body?.exclude)
       ? body.exclude.filter((v: unknown): v is string => typeof v === "string")
       : undefined;
@@ -113,7 +126,15 @@ async function bulk(req: Request): Promise<NextResponse> {
       for (const row of flipped) {
         await ensureAsset(userId, row.domain, { candidateId: row.id });
       }
-      return NextResponse.json({ updated: flipped.length, assets: flipped.length });
+      // Bought domains are filed into the "bought" group, so the status and the group never
+      // have to be kept in step by hand. The name follows the interface language the client
+      // sends; an existing group under any language's name is reused (acquiredGroup.ts).
+      let groupId: string | null = null;
+      if (flipped.length) {
+        groupId = await ensureAcquiredGroup(userId, sanitizeAcquiredGroupName(body?.groupName));
+        await setCandidateGroup(userId, { ids: flipped.map(r => r.id) }, groupId);
+      }
+      return NextResponse.json({ updated: flipped.length, assets: flipped.length, groupId });
     }
     return NextResponse.json({ error: "unknown_action" }, { status: 400 });
   } catch (e) {

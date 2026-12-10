@@ -25,6 +25,7 @@ How to read the tables:
 | Sitemap inventory and diff | Site → Indexing | Free |
 | URL Inspection, manual and automatic (2,000 per property per day) | Site → Indexing | Google quota |
 | Alerts and digests | Settings → Notifications, Digest | Free (you bring the channel) |
+| Chains from Search Console data (daily) | Top menu → Network → Chains | Free |
 | Trend radar (rising GSC queries + Google autocomplete) | SEO Tools → Demand | Free / Google quota |
 | Brand mentions (Google News, Wikipedia, Wikidata) | Site → Visibility → Mentions | Free |
 | Footprints report, hreflang generator | SEO Tools | Free |
@@ -54,6 +55,7 @@ How to read the tables:
 | Telegram / Slack / Discord / Teams / e-mail / webhook | The channel's bot, webhook or SMTP | [Notifications](Notifications) |
 | Google Business Profile reviews and posts | GBP API access (granted by Google on request) | [Local SEO](Local-SEO#google-business-profile) |
 | Publishing to WordPress | WordPress application password | [Publishing](Publishing-and-Magic-Links) |
+| Chains by the hour, switch detection | Your own Rybbit (self-hosted: free; Rybbit Cloud: Standard/Pro plan, one request per domain per hour) | [Chains](Chains#connecting-rybbit) |
 
 ## Needs a paid key (yours)
 
@@ -61,6 +63,7 @@ How to read the tables:
 |---|---|---|
 | Rank Tracker | A SERP provider: Serper, DataForSEO, ScrapingRobot, or your A-Parser | Serper ≈ $0.0003 per check; A-Parser: proxies only |
 | AI SEO Tools (outlines, articles, rewriter, landing, analysis, policy) | An AI provider key | Your provider's token price, no markup |
+| [AI Assistant](AI-Assistant) chat on every page | The same AI key, with a model that supports tool calling | A few cheap-model turns per answer; paid actions ask first |
 | Keyword clustering, outline / gap research | SERP key (+ AI key for outlines; Firecrawl optional for anti-bot pages) | per SERP query |
 | AI Visibility: live AI-answer checks | OpenAI / Anthropic / Gemini / Perplexity / xAI keys (web search on) | about 4 billed calls per question per check |
 | AI Overviews as an engine | DataForSEO (SERP Advanced) or A-Parser | per SERP |

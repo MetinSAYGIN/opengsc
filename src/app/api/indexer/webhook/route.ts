@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { rawExec } from "@/lib/db/raw";
+import { parseWebhookBody } from "@/lib/indexer/webhookInput";
+import { countDeltas, domainLogRetentionSql, hostOf, hostUrlPrefixes, urlHasHost } from "@/lib/indexer/webhookStats";
 
 // Valid bot types the doorway may report directly (kept in sync with the doorway script).
 const VALID_BOT_TYPES = ["google", "bing", "yandex", "mailru", "ai", "other"];
@@ -38,12 +40,13 @@ function getBotType(ua: string): string {
 
 export async function POST(req: Request) {
   try {
-    const body = await req.json();
-    const { apiKey, url, ip, userAgent, statusCode, referer, isRedirect } = body;
-
-    if (!apiKey) {
-      return NextResponse.json({ error: "Missing API Key" }, { status: 400 });
+    // Every field is type- and length-checked before it reaches a query: see webhookInput.ts for
+    // why a non-string apiKey must never get as far as `findFirst`.
+    const parsed = parseWebhookBody(await req.json().catch(() => null));
+    if (!parsed.ok) {
+      return NextResponse.json({ error: parsed.error }, { status: 400 });
     }
+    const { apiKey, url, ip, userAgent, statusCode: code, referer, isRedirect, botType: reported } = parsed.value;
 
     // Find domain associated with this API key
     const domain = await prisma.indexerDomain.findFirst({
@@ -55,11 +58,9 @@ export async function POST(req: Request) {
     }
 
     // Prefer the bot type the doorway already computed (newer scripts send it); else parse the UA.
-    const reported = typeof body.botType === "string" ? body.botType.toLowerCase() : "";
     const botType = isRedirect
       ? "redirect"
-      : (VALID_BOT_TYPES.includes(reported) ? reported : getBotType(userAgent || ""));
-    const code = statusCode ? parseInt(statusCode) : 200;
+      : (VALID_BOT_TYPES.includes(reported) ? reported : getBotType(userAgent));
     const dateStr = new Date().toISOString().split("T")[0];
 
     // 1. Increment pre-aggregated daily stat (fast O(1) upsert)
@@ -76,34 +77,57 @@ export async function POST(req: Request) {
       code
     );
 
+    // Count before the new row exists, so a repeat of the same address adds nothing.
+    const urlSeen = !!(await prisma.indexerLog.findFirst({
+      where: { domainId: domain.id, url },
+      select: { id: true },
+    }));
+    const host = hostOf(url);
+    let hostSeen = false;
+    if (host) {
+      const { equals, startsWith } = hostUrlPrefixes(host);
+      const candidates = await prisma.indexerLog.findMany({
+        where: {
+          domainId: domain.id,
+          OR: [
+            ...equals.map((value) => ({ url: value })),
+            ...startsWith.map((value) => ({ url: { startsWith: value } })),
+          ],
+        },
+        select: { url: true },
+      });
+      hostSeen = candidates.some((row) => urlHasHost(row.url, host));
+    }
+    const deltas = countDeltas({
+      url,
+      domainName: domain.domain,
+      urlSeen,
+      hostSeen,
+    });
+
     // 2. Create raw log entry (for 7-day live inspection window)
     await prisma.indexerLog.create({
       data: {
         domainId: domain.id,
-        url: url || "/",
-        ip: ip || "0.0.0.0",
-        userAgent: userAgent || "Unknown",
+        url,
+        ip,
+        userAgent,
         botType,
         statusCode: code,
-        referer: referer || null,
+        referer,
       },
     });
 
-    // 3. Periodic log retention purge (~1% of requests) to keep raw logs clean (capped at 5,000 rows)
+    // 3. Occasionally drop this domain's old rows. Other domains stay put.
     if (Math.random() < 0.01) {
-      rawExec(`DELETE FROM "IndexerLog" WHERE "id" NOT IN (SELECT "id" FROM "IndexerLog" ORDER BY "timestamp" DESC LIMIT 5000)`).catch(() => {});
+      rawExec(domainLogRetentionSql(), domain.id, domain.id).catch(() => {});
     }
-
-    // Update pages and subdomains counts on the domain dynamically
-    // A page is logged, let's simulate the page counts growth
-    const isNewPage = Math.random() > 0.7; // Simulate page growth
-    const isNewSubdomain = url.includes(".") && Math.random() > 0.85;
 
     await prisma.indexerDomain.update({
       where: { id: domain.id },
       data: {
-        pagesCount: { increment: isNewPage ? 1 : 0 },
-        subdomainsCount: { increment: isNewSubdomain ? 1 : 0 },
+        pagesCount: { increment: deltas.pages },
+        subdomainsCount: { increment: deltas.subdomains },
       },
     });
 

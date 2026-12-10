@@ -1,5 +1,6 @@
 "use client";
 
+import RybbitSettingsCard from "@/components/RybbitSettingsCard";
 import { useEffect, useState } from "react";
 import { signIn, useSession } from "next-auth/react";
 import {
@@ -7,6 +8,7 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/i18n/LanguageProvider";
+import { defaultModelFor, OLLAMA_CLOUD_BASE_URL, OLLAMA_LOCAL_BASE_URL } from "@/lib/providerDefaults";
 import { readChartTypePref, writeChartTypePref } from "@/lib/chartCandles";
 import TeamMembersPanel from "@/components/TeamMembersPanel";
 import {
@@ -22,6 +24,7 @@ import PushSettingsCard from "@/components/PushSettingsCard";                   
 import ReportBrandingCard from "@/components/reports/ReportBrandingCard";           // N8
 import WidgetSettingsCard from "@/components/leads/WidgetSettingsCard";             // N9
 import ExtensionTokenCard from "@/components/ExtensionTokenCard";                   // N11
+import AssistantSettings from "@/components/assistant/AssistantSettings";
 
 // One tab per integration or concern — each setting lives in exactly one place. Grouped in the
 // sidebar as: data sources · providers · notifications & integrations · instance.
@@ -503,13 +506,29 @@ function AccountsSection({ user, accounts, loadingAccounts, removing, onAdd, onR
 }
 
 // ─── Section: API & MCP Keys ──────────────────────────────────────────────────
+type McpUsage = { lastUsedAt: string | null; lastIp: string | null } | null;
+type McpLinkRow = {
+  id: string; label: string; display: string | null; allowWrite: boolean; allowSpend: boolean;
+  createdAt: string; lastUsedAt: string | null; lastIp: string | null;
+};
+
 function ApiSection() {
   const { t } = useLanguage();
-  const [token, setToken] = useState<string | null>(null);
+  // Tokens are stored hashed: the server only ever returns a display prefix. The full value lives
+  // in `fresh` / `freshLink` right after it is minted and is gone on the next page load.
+  const [display, setDisplay] = useState<string | null>(null);
+  const [usage, setUsage] = useState<McpUsage>(null);
+  const [fresh, setFresh] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [visible, setVisible] = useState(false);
   const [copied, setCopied] = useState<string>("");
+  const [links, setLinks] = useState<McpLinkRow[]>([]);
+  const [linksNotMigrated, setLinksNotMigrated] = useState(false);
+  const [linkLabel, setLinkLabel] = useState("");
+  const [linkWrite, setLinkWrite] = useState(false);
+  const [linkSpend, setLinkSpend] = useState(false);
+  const [freshLink, setFreshLink] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string>("");
   const [client, setClient] = useState<"claude-code" | "claude-desktop" | "cursor" | "codex">("claude-code");
   // Read from the server rather than hand-maintained here: a second copy of the registry
   // in the UI is a copy that silently goes stale, which is exactly what happened before.
@@ -517,10 +536,22 @@ function ApiSection() {
 
   const appUrl = typeof window !== "undefined" ? window.location.origin : "https://your-domain.com";
   const endpoint = `${appUrl}/api/mcp`;
-  const shownToken = token ?? "<TOKEN>";
+  const shownToken = fresh ?? "<TOKEN>";
+  const desktopUrl = freshLink ?? `${endpoint}?token=<CONNECTOR_LINK_TOKEN>`;
+
+  const loadLinks = () =>
+    fetch("/api/settings/mcp-links").then(r => r.json()).then(d => {
+      setLinksNotMigrated(!!d.notMigrated);
+      setLinks(Array.isArray(d.links) ? d.links : []);
+    }).catch(() => setLinks([]));
 
   useEffect(() => {
-    fetch("/api/settings/mcp-token").then(r => r.json()).then(d => { setToken(d.token ?? null); setLoading(false); }).catch(() => setLoading(false));
+    fetch("/api/settings/mcp-token").then(r => r.json()).then(d => {
+      setDisplay(d.display ?? null);
+      setUsage(d.usage ?? null);
+      setLoading(false);
+    }).catch(() => setLoading(false));
+    loadLinks();
     // Same-origin, so the session cookie authenticates it — no MCP token needed to look.
     fetch("/api/mcp/tools").then(r => r.json()).then(d => setTools(Array.isArray(d.tools) ? d.tools : [])).catch(() => setTools([]));
   }, []);
@@ -529,15 +560,44 @@ function ApiSection() {
     setBusy(true);
     try {
       const d = await fetch("/api/settings/mcp-token", { method: "POST" }).then(r => r.json());
-      if (d.token) { setToken(d.token); setVisible(true); }
+      if (d.token) { setFresh(d.token); setDisplay(d.display ?? null); setUsage(null); }
     } catch {}
     setBusy(false);
   };
   const revoke = async () => {
     setBusy(true);
-    try { await fetch("/api/settings/mcp-token", { method: "DELETE" }); setToken(null); } catch {}
+    try { await fetch("/api/settings/mcp-token", { method: "DELETE" }); setFresh(null); setDisplay(null); setUsage(null); } catch {}
     setBusy(false);
   };
+  const createLink = async () => {
+    setBusy(true); setLinkError("");
+    try {
+      const res = await fetch("/api/settings/mcp-links", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: linkLabel, allowWrite: linkWrite, allowSpend: linkSpend }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.token) {
+        setLinkError(d.error === "too_many_links" ? t("mcpLinkTooMany") : t("mcpLinksNotMigrated"));
+      } else {
+        setFreshLink(`${endpoint}?token=${d.token}`);
+        setLinkLabel(""); setLinkWrite(false); setLinkSpend(false);
+        setClient("claude-desktop");
+        await loadLinks();
+      }
+    } catch { setLinkError(t("mcpLinksNotMigrated")); }
+    setBusy(false);
+  };
+  const revokeLink = async (id: string) => {
+    setBusy(true);
+    try { await fetch(`/api/settings/mcp-links?id=${encodeURIComponent(id)}`, { method: "DELETE" }); await loadLinks(); } catch {}
+    setBusy(false);
+  };
+  const usageLine = (lastUsedAt: string | null, lastIp: string | null) =>
+    lastUsedAt
+      ? t("mcpLastUsed").replace("{when}", new Date(lastUsedAt).toLocaleString()).replace("{ip}", lastIp || "—")
+      : t("mcpNeverUsed");
   const copy = (what: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopied(what);
@@ -550,16 +610,16 @@ function ApiSection() {
       cmd: `claude mcp add --transport http opengsc ${endpoint} --header "Authorization: Bearer ${shownToken}"`,
     },
     // Claude Desktop's "Add custom connector" dialog has a URL field and, behind Advanced
-    // settings, OAuth Client ID / Client Secret — and nothing else. There is no header
-    // field, so the Bearer line this panel used to print had nowhere to go; pasting the
-    // token into OAuth Client ID (the obvious guess) silently does nothing. Hence the URL
-    // carries the token instead, with the header-based alternative underneath for anyone
-    // who would rather keep it out of a URL.
+    // settings, OAuth Client ID / Client Secret — and nothing else. There is no header field,
+    // so the token has to travel in the URL. That URL is a connector link (McpLink), not the
+    // main token: a URL ends up in logs and screenshots, so a link reads and runs free actions
+    // unless the owner allowed more when creating it, and it can be revoked on its own.
+    // The header-based mcp-remote bridge underneath keeps the main token out of any URL.
     "claude-desktop": {
       label: "Claude Desktop",
       cmd: `${t("mcpDesktopHint")}
 
-URL: ${endpoint}?token=${shownToken}
+URL: ${desktopUrl}
 
 ${t("mcpDesktopNoHeader")}
 
@@ -617,24 +677,86 @@ http_headers = { "Authorization" = "Bearer ${shownToken}" }`,
           <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--color-text-primary)", marginBottom: "8px" }}>{t("mcpTokenTitle")}</div>
           {loading ? (
             <div style={{ fontSize: "13px", color: "var(--color-text-secondary)" }}>…</div>
-          ) : token ? (
-            <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-              <code style={{ flex: 1, minWidth: "220px", padding: "10px 14px", fontSize: "12px", fontFamily: "monospace", color: "var(--color-text-primary)", background: "rgba(255,255,255,0.04)", border: "1px solid var(--color-border)", borderRadius: "8px", wordBreak: "break-all" }}>
-                {visible ? token : token.slice(0, 10) + "•".repeat(24)}
-              </code>
-              <button onClick={() => setVisible(v => !v)} style={{ padding: "9px 10px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: "var(--color-text-secondary)", cursor: "pointer" }}><Eye size={14} /></button>
-              <button onClick={() => copy("token", token)} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: copied === "token" ? "#10B981" : "var(--color-text-secondary)", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: "5px" }}>
-                {copied === "token" ? <CheckCircle size={13} /> : <Copy size={13} />} {copied === "token" ? t("mcpCopied") : t("mcpCopy")}
-              </button>
-              <button onClick={generate} disabled={busy} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: "var(--color-text-secondary)", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpRotate")}</button>
-              <button onClick={revoke} disabled={busy} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid rgba(239,68,68,0.25)", background: "rgba(239,68,68,0.08)", color: "#f87171", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpRevoke")}</button>
+          ) : fresh || display ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                <code style={{ flex: 1, minWidth: "220px", padding: "10px 14px", fontSize: "12px", fontFamily: "monospace", color: "var(--color-text-primary)", background: "rgba(255,255,255,0.04)", border: "1px solid var(--color-border)", borderRadius: "8px", wordBreak: "break-all" }}>
+                  {fresh ?? display}
+                </code>
+                {fresh && (
+                  <button onClick={() => copy("token", fresh)} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: copied === "token" ? "#10B981" : "var(--color-text-secondary)", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: "5px" }}>
+                    {copied === "token" ? <CheckCircle size={13} /> : <Copy size={13} />} {copied === "token" ? t("mcpCopied") : t("mcpCopy")}
+                  </button>
+                )}
+                <button onClick={generate} disabled={busy} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: "var(--color-text-secondary)", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpRotate")}</button>
+                <button onClick={revoke} disabled={busy} style={{ padding: "9px 12px", borderRadius: "8px", border: "1px solid rgba(239,68,68,0.25)", background: "rgba(239,68,68,0.08)", color: "#f87171", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpRevoke")}</button>
+              </div>
+              <div style={{ fontSize: "12px", color: fresh ? "#FCD34D" : "var(--color-text-secondary)" }}>{fresh ? t("tokenShownOnce") : t("tokenHiddenHint")}</div>
+              {!fresh && <div style={{ fontSize: "12px", color: "var(--color-text-secondary)" }}>{usageLine(usage?.lastUsedAt ?? null, usage?.lastIp ?? null)}</div>}
             </div>
           ) : (
             <button onClick={generate} disabled={busy} style={{ padding: "10px 18px", borderRadius: "8px", border: "none", background: "var(--color-accent-blue)", color: "#fff", fontSize: "13px", fontWeight: 600, cursor: "pointer" }}>
               {busy ? "…" : t("mcpGenerate")}
             </button>
           )}
-          <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginTop: "8px", lineHeight: 1.6 }}>{t("mcpTokenNote")}</div>
+          <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginTop: "8px", lineHeight: 1.6 }}>{t("mcpTokenNote")} {t("mcpUrlTokenNote")}</div>
+        </div>
+
+        {/* Connector links: separate, scoped tokens for clients that only take a URL */}
+        <div style={{ marginBottom: "20px" }}>
+          <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--color-text-primary)", marginBottom: "4px" }}>{t("mcpLinksTitle")}</div>
+          <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "10px", lineHeight: 1.6 }}>{t("mcpLinksSub")}</div>
+          {linksNotMigrated ? (
+            <div style={{ fontSize: "12px", color: "#FCD34D" }}>{t("mcpLinksNotMigrated")}</div>
+          ) : (
+            <>
+              {freshLink && (
+                <div style={{ marginBottom: "10px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                  <div style={{ fontSize: "12px", color: "#FCD34D" }}>{t("mcpLinkNew")}</div>
+                  <div style={codeBox}>
+                    <code style={{ flex: 1, padding: "10px 14px", fontSize: "12px", fontFamily: "monospace", color: "var(--color-text-primary)", wordBreak: "break-all" }}>{freshLink}</code>
+                    <button onClick={() => copy("link", freshLink)} style={{ padding: "0 14px", background: "transparent", border: "none", borderLeft: "1px solid var(--color-border)", color: copied === "link" ? "#10B981" : "var(--color-text-secondary)", cursor: "pointer" }}>
+                      {copied === "link" ? <CheckCircle size={15} /> : <Copy size={15} />}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {links.length === 0 ? (
+                <div style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginBottom: "10px" }}>{t("mcpLinksEmpty")}</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "10px" }}>
+                  {links.map(l => (
+                    <div key={l.id} style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap", padding: "8px 12px", border: "1px solid var(--color-border)", borderRadius: "8px" }}>
+                      <div style={{ flex: 1, minWidth: "200px", display: "flex", flexDirection: "column", gap: "2px" }}>
+                        <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--color-text-primary)" }}>
+                          {l.label || "—"} <code style={{ fontSize: "11px", color: "var(--color-text-secondary)", fontWeight: 400 }}>{l.display}</code>
+                        </div>
+                        <div style={{ fontSize: "11px", color: "var(--color-text-secondary)" }}>
+                          {[t("mcpLinkRead"), l.allowWrite ? t("mcpLinkScopeWrite") : null, l.allowSpend ? t("mcpLinkScopeSpend") : null].filter(Boolean).join(" · ")}
+                          {" — "}{usageLine(l.lastUsedAt, l.lastIp)}
+                        </div>
+                      </div>
+                      <button onClick={() => revokeLink(l.id)} disabled={busy} style={{ padding: "6px 10px", borderRadius: "8px", border: "1px solid rgba(239,68,68,0.25)", background: "rgba(239,68,68,0.08)", color: "#f87171", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpLinkRevoke")}</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px", padding: "12px", border: "1px dashed var(--color-border)", borderRadius: "8px" }}>
+                <input value={linkLabel} onChange={e => setLinkLabel(e.target.value)} maxLength={80} placeholder={t("mcpLinkLabel")}
+                  style={{ padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--color-border)", background: "transparent", color: "var(--color-text-primary)", fontSize: "13px" }} />
+                <label style={{ display: "flex", gap: "8px", alignItems: "center", fontSize: "12px", color: "var(--color-text-secondary)", cursor: "pointer" }}>
+                  <input type="checkbox" checked={linkWrite} onChange={e => setLinkWrite(e.target.checked)} /> {t("mcpLinkAllowWrite")}
+                </label>
+                <label style={{ display: "flex", gap: "8px", alignItems: "center", fontSize: "12px", color: "var(--color-text-secondary)", cursor: "pointer" }}>
+                  <input type="checkbox" checked={linkSpend} onChange={e => setLinkSpend(e.target.checked)} /> {t("mcpLinkAllowSpend")}
+                </label>
+                <div>
+                  <button onClick={createLink} disabled={busy} style={{ padding: "8px 16px", borderRadius: "8px", border: "none", background: "var(--color-accent-blue)", color: "#fff", fontSize: "12px", fontWeight: 600, cursor: "pointer" }}>{t("mcpLinkCreate")}</button>
+                </div>
+                {linkError && <div style={{ fontSize: "12px", color: "#f87171" }}>{linkError}</div>}
+              </div>
+            </>
+          )}
         </div>
 
         {/* Endpoint */}
@@ -658,7 +780,7 @@ http_headers = { "Authorization" = "Bearer ${shownToken}" }`,
               </button>
             ))}
           </div>
-          {!token && <div style={{ fontSize: "12px", color: "#FCD34D" }}>{t("mcpNoTokenYet")}</div>}
+          {!fresh && <div style={{ fontSize: "12px", color: "#FCD34D" }}>{display ? t("mcpPasteToken") : t("mcpNoTokenYet")}</div>}
           <div style={codeBox}>
             <pre style={{ flex: 1, padding: "12px 16px", fontSize: "12px", fontFamily: "monospace", color: "var(--color-text-secondary)", whiteSpace: "pre-wrap", wordBreak: "break-all", margin: 0 }}>{commands[client].cmd}</pre>
             <button onClick={() => copy("cmd", commands[client].cmd)} style={{ padding: "0 14px", background: "transparent", border: "none", borderLeft: "1px solid var(--color-border)", color: copied === "cmd" ? "#10B981" : "var(--color-text-secondary)", cursor: "pointer", flexShrink: 0 }}>
@@ -1021,6 +1143,17 @@ function NotificationsSection() {
           {/* Off by default and dependent on a loaded backlink profile — it reads stored rows
               and never calls a provider, so enabling it cannot cost anything by itself. */}
           <AlertRow alerts={alerts} onSave={saveAlerts} id="lostLink" label={t("alertLostLink")} value={alerts.lostLink} unit={t("alertLostLinkDr")} field="minDr" />
+          {/* Chains: messages for the switches and drops the hourly Rybbit detector records. No
+              threshold — the detector's own rule decides; off by default (daily re-glues = many messages). */}
+          {alerts.chainSwitch && (
+            <div style={alertRowStyle}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontSize: "13px", color: "var(--color-text-primary)", cursor: "pointer", minWidth: "260px" }}>
+                <input type="checkbox" checked={!!alerts.chainSwitch.on} onChange={e => saveAlerts({ ...alerts, chainSwitch: { ...alerts.chainSwitch, on: e.target.checked } })} />
+                {t("alertChainSwitch")}
+              </label>
+              <span style={{ fontSize: "12px", color: "var(--color-text-secondary)", flex: "1 1 260px" }}>{t("alertChainSwitchHint")}</span>
+            </div>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: "10px", marginTop: "12px" }}>
             <button onClick={async () => {
               const d = await fetch("/api/settings/alerts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "run" }) }).then(r => r.json());
@@ -1059,6 +1192,19 @@ function NotificationsSection() {
 
 // ─── AI Configuration Section Component ───────────────────────────────────────
 const AI_PROVIDERS = [
+  // Ollama leads the list because it is the app's default provider — the card a user scans first
+  // should be the one that is actually active for them.
+  {
+    id: "ollama",
+    name: "Ollama",
+    model: "deepseek-v4.1-flash:1017-cloud",
+    placeholder: "ollama",
+    hint: "Default AI provider. One card, two targets: paste an Ollama Cloud key and every call goes to https://ollama.com/v1; leave the key empty and it uses the local daemon (no key needed). The endpoint field overrides both. Pick any model from the live catalogue — Cloud exposes the whole hosted set.",
+    docsUrl: "https://docs.ollama.com",
+    docsLabel: "docs.ollama.com",
+    color: "#64748B",
+    logo: "OL",
+  },
   {
     id: "anthropic",
     name: "Anthropic",
@@ -1185,6 +1331,9 @@ const OFFICIAL_ENDPOINTS: Record<string, string> = {
   kie: "https://api.kie.ai",
   deepseek: "https://api.deepseek.com",
   qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  // The endpoint actually used when the field is empty depends on whether a key is stored
+  // (lib/providerDefaults.ts ollamaEndpoint), so the input renders a dynamic placeholder.
+  ollama: OLLAMA_LOCAL_BASE_URL,
 };
 
 function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] }) {
@@ -1200,19 +1349,32 @@ function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] })
   const [modelsErr, setModelsErr] = useState(false);
   // Only rendered for zai; "" means the general API endpoint (the default in lib/llm.ts).
   const [endpoint, setEndpoint] = useState("");
-  const isConfigured = key.trim().length > 6;
+  // Which provider every task currently resolves to. "Configured" and "actually used" are
+  // different states, and the difference used to be invisible on this screen.
+  const [active, setActive] = useState(false);
+  // Ollama needs no key: saving the card writes its marker even with an empty key field, so
+  // presence of the entry (not its length) decides "configured" — same rule the live model
+  // selector uses (lib/seo/keys.ts getConfiguredProviders). An endpoint-only local setup counts
+  // too: that is a daemon reached by URL with no key anywhere.
+  const isConfigured = provider.id === "ollama"
+    ? (typeof window !== "undefined" && localStorage.getItem(storageKey) !== null)
+      || key.trim().length > 0 || endpoint.trim().length > 0
+    : key.trim().length > 6;
 
   useEffect(() => {
     setKey(localStorage.getItem(storageKey) || "");
     setModel(localStorage.getItem(modelKey) || "");
     setEndpoint(localStorage.getItem(`aiBaseUrl_${provider.id}`) || "");
+    setActive(localStorage.getItem("aiProvider") === provider.id);
   }, [storageKey, modelKey, provider.id]);
 
   // Live model list from the provider's own API (server-side proxy avoids CORS). The endpoint
   // rides along so proxy gateways (anthropic + aiBaseUrl_) are queried at their own catalogue
   // instead of the official one, where the proxy key is meaningless.
   const loadModels = async (apiKey: string) => {
-    if (!apiKey.trim()) return;
+    // Ollama discovers its catalogue without a key (the daemon is unauthenticated) — only
+    // keyed providers need a key before the probe goes out.
+    if (!apiKey.trim() && provider.id !== "ollama") return;
     setModelsLoading(true); setModelsErr(false);
     try {
       const res = await fetch("/api/seo/models", {
@@ -1234,12 +1396,31 @@ function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] })
   };
 
   const handleSave = () => {
-    localStorage.setItem(storageKey, key.trim());
-    // Also update aiProvider/aiApiKey for compatibility with SetupModal
-    if (key.trim()) {
+    // Ollama: the save itself is the configuration even with an empty key field (the local
+    // daemon needs no key) — so the marker is always written and the card always becomes the
+    // active provider. Keyed providers keep the old rule: only a real key saves and activates.
+    if (provider.id === "ollama") {
+      localStorage.setItem(storageKey, key.trim());
       localStorage.setItem("aiProvider", provider.id);
-      localStorage.setItem("aiApiKey", key.trim());
+      if (key.trim()) localStorage.setItem("aiApiKey", key.trim());
+      else localStorage.removeItem("aiApiKey");
+      // A Cloud key with no model chosen is still runnable: the cloud catalogue has a known
+      // default. Recording it keeps the badge, per-task resolution and MCP jobs naming the same
+      // model instead of reporting "not configured" until someone opens the picker.
+      const fallbackModel = defaultModelFor("ollama");
+      if (key.trim() && !localStorage.getItem(modelKey) && fallbackModel) {
+        localStorage.setItem(modelKey, fallbackModel);
+        setModel(fallbackModel);
+      }
+    } else {
+      localStorage.setItem(storageKey, key.trim());
+      // Also update aiProvider/aiApiKey for compatibility with SetupModal
+      if (key.trim()) {
+        localStorage.setItem("aiProvider", provider.id);
+        localStorage.setItem("aiApiKey", key.trim());
+      }
     }
+    setActive(true);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -1275,6 +1456,12 @@ function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] })
           <div style={{ fontSize: "13px", fontWeight: 700, color: "var(--color-text-primary)" }}>{provider.name}</div>
           <div style={{ fontSize: "11px", color: model ? provider.color : "var(--color-text-secondary)", fontFamily: model ? "monospace" : undefined }}>{model || provider.model}</div>
         </div>
+        {active && (
+          <span title="Every AI task runs on this provider unless a per-task override says otherwise"
+            style={{ fontSize: "10px", fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", color: provider.color, background: `${provider.color}1f`, border: `1px solid ${provider.color}55`, borderRadius: "999px", padding: "2px 7px", flexShrink: 0 }}>
+            Default
+          </span>
+        )}
         {isConfigured ? (
           <span style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: "#10B981", fontWeight: 600, flexShrink: 0 }}>
             <CheckCircle size={12} color="#10B981" /> {t("scConnected") || "Connected"}
@@ -1319,7 +1506,7 @@ function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] })
         )}
         <button
           onClick={handleSave}
-          disabled={!key.trim()}
+          disabled={provider.id !== "ollama" && !key.trim()}
           style={{
             padding: "8px 14px", borderRadius: "8px", border: "none",
             background: saved ? "rgba(16,185,129,0.2)" : key.trim() ? `${provider.color}25` : "rgba(255,255,255,0.06)",
@@ -1374,7 +1561,11 @@ function AIProviderCard({ provider }: { provider: typeof AI_PROVIDERS[number] })
               if (v) localStorage.setItem(`aiBaseUrl_${provider.id}`, v);
               else localStorage.removeItem(`aiBaseUrl_${provider.id}`);
             }}
-            placeholder={OFFICIAL_ENDPOINTS[provider.id] || "https://"}
+            placeholder={provider.id === "ollama"
+              ? (key.trim() || (typeof window !== "undefined" && (localStorage.getItem(storageKey) || "").trim())
+                ? OLLAMA_CLOUD_BASE_URL
+                : OLLAMA_LOCAL_BASE_URL)
+              : (OFFICIAL_ENDPOINTS[provider.id] || "https://")}
             style={{
               width: "100%", padding: "8px 12px",
               borderRadius: "8px", border: "1px solid var(--color-border)",
@@ -1441,6 +1632,10 @@ function AiModelsSection() {
         <SectionTitle icon={<Sparkles size={17} color="#8B5CF6" />} title={t("aiGenTitle")} sub={t("aiGenSub")} />
         <AiGenerationSettings />
       </SectionCard>
+      <SectionCard>
+        <SectionTitle icon={<Sparkles size={17} color="#8B5CF6" />} title={t("asstSetTitle")} sub={t("asstSetDesc")} />
+        <AssistantSettings />
+      </SectionCard>
     </div>
   );
 }
@@ -1484,6 +1679,7 @@ function IndexApiSection({ part }: { part: "indexing" | "xmlriver" }) {
   // XML River state
   const [xrUserId,  setXrUserId]  = useState("");
   const [xrApiKey,  setXrApiKey]  = useState("");
+  const [xrPrice,   setXrPrice]   = useState("");
   const [xrStatus,  setXrStatus]  = useState<"idle"|"checking"|"ok"|"error">("idle");
   const [xrMsg,     setXrMsg]     = useState("");
   const [xrSaving,  setXrSaving]  = useState(false);
@@ -1508,6 +1704,8 @@ function IndexApiSection({ part }: { part: "indexing" | "xmlriver" }) {
         if (d.xmlRiver?.userId)           setXrUserId(d.xmlRiver.userId);
         // xrApiKey is masked — don't put it in the input; just track configured state
         if (d.xmlRiver?.configured)       setXrStatus("ok");
+        // The price is not a secret — load it so the field shows the live value
+        if (d.xmlRiver?.priceUsd != null) setXrPrice(String(d.xmlRiver.priceUsd));
         if (d.twoIndex?.configured)       { setNiConfigured(true); setNiStatus("ok"); }
       })
       .catch(() => {});
@@ -1565,7 +1763,7 @@ function IndexApiSection({ part }: { part: "indexing" | "xmlriver" }) {
     await fetch("/api/settings/api-keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ xmlRiverUserId: xrUserId, xmlRiverApiKey: xrApiKey }),
+      body: JSON.stringify({ xmlRiverUserId: xrUserId, xmlRiverApiKey: xrApiKey, xmlRiverPriceUsd: xrPrice }),
     });
     setXrSaving(false); setXrSaved(true);
     setTimeout(() => setXrSaved(false), 2000);
@@ -1741,6 +1939,12 @@ function IndexApiSection({ part }: { part: "indexing" | "xmlriver" }) {
         <div style={rowStyle}>
           <input value={xrApiKey} onChange={e => setXrApiKey(e.target.value)} placeholder="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" type="password" style={inputStyle} />
         </div>
+
+        <label style={labelStyle}>{t("xrPriceLabel")}</label>
+        <div style={rowStyle}>
+          <input value={xrPrice} onChange={e => setXrPrice(e.target.value)} placeholder="0.002" inputMode="decimal" style={inputStyle} />
+        </div>
+        <p style={{ fontSize: "11px", color: "var(--color-text-secondary)", marginTop: "-4px", marginBottom: "10px" }}>{t("xrPriceHint")}</p>
 
         {xrMsg && <p style={{ fontSize: "12px", color: statusColor(xrStatus), marginBottom: "10px" }}>{xrMsg}</p>}
 
@@ -2007,6 +2211,7 @@ function IntegrationsSection() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
       <ApiSection />
+      <RybbitSettingsCard />
       <ExtensionTokenCard />
       <WidgetSettingsCard />
     </div>

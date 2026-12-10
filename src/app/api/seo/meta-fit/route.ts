@@ -1,3 +1,4 @@
+import { DEFAULT_AI_PROVIDER, aiConfigReady } from "@/lib/providerDefaults";
 import { NextResponse } from "next/server";
 import { workspaceUserId } from "@/lib/team/workspace";
 import { resolveAiCreds } from "@/lib/mcp/shared";
@@ -106,14 +107,17 @@ export async function POST(req: Request) {
     if (bodyKey) {
       llm = {
         allow: true,
-        provider: String(b.aiProvider ?? "anthropic"),
+        provider: String(b.aiProvider ?? DEFAULT_AI_PROVIDER),
         apiKey: bodyKey,
         model: b.model ? String(b.model) : undefined,
         baseUrl: b.aiBaseUrl ? String(b.aiBaseUrl) : undefined,
       };
     } else {
       const creds = await resolveAiCreds(userId, b, "text").catch(() => null);
-      if (!creds?.aiApiKey) return NextResponse.json({ error: "no_ai_key" }, { status: 400 });
+      // Keyless local Ollama passes (aiConfigReady); every other provider still needs a key.
+      if (!creds || !aiConfigReady(creds.aiProvider, creds.aiApiKey, creds.aiBaseUrl)) {
+        return NextResponse.json({ error: "no_ai_key" }, { status: 400 });
+      }
       llm = {
         allow: true, provider: creds.aiProvider, apiKey: creds.aiApiKey,
         model: creds.model, baseUrl: creds.aiBaseUrl,

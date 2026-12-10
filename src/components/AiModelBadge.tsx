@@ -17,7 +17,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { SlidersHorizontal, ChevronDown, ArrowRight } from "lucide-react";
 import { useLanguage } from "@/lib/i18n/LanguageProvider";
-import { AI_PROVIDER_NAMES, resolveTaskCreds, type CredOrigin, type ResolvedTaskCreds } from "@/lib/seo/keys";
+import { AI_PROVIDER_NAMES, aiCredsReady, misplacedAiCreds, ollamaReadinessIssue, resolveTaskCreds, type CredOrigin, type ResolvedTaskCreds } from "@/lib/seo/keys";
 import { tasksForPath, type AiTaskDef } from "@/lib/seo/aiTasks";
 
 type Row = { task: AiTaskDef; creds: ResolvedTaskCreds };
@@ -43,9 +43,18 @@ export default function AiModelBadge({ pathname }: { pathname: string }) {
   // localStorage is unavailable during SSR, so this resolves after mount. Until then the badge
   // renders as the plain settings link it replaces rather than flashing a wrong model name.
   useEffect(() => {
-    const tasks = tasksForPath(pathname);
-    setRows(tasks.length ? tasks.map(task => ({ task, creds: resolveTaskCreds(task.id) })) : null);
+    const reread = () => {
+      const tasks = tasksForPath(pathname);
+      setRows(tasks.length ? tasks.map(task => ({ task, creds: resolveTaskCreds(task.id) })) : null);
+    };
+    reread();
     setOpen(false);
+    // SeoKeysSync announces the credentials it restored from the server mirror — and the Ollama
+    // Cloud migration it just performed (which is what changes this badge's provider/model on an
+    // upgraded install). Without listening, the badge kept showing the model resolved before the
+    // migration ran: "Ollama · llama3.2:3b" on a page whose calls were already going to Cloud.
+    window.addEventListener("seo-keys-restored", reread);
+    return () => window.removeEventListener("seo-keys-restored", reread);
   }, [pathname]);
 
   const onDocClick = useCallback((e: MouseEvent) => {
@@ -70,8 +79,14 @@ export default function AiModelBadge({ pathname }: { pathname: string }) {
   }
 
   const primary = rows[0];
-  const missingKey = rows.some(r => !r.creds.apiKey);
-  const summary = !primary.creds.apiKey
+  // Ollama is ready without a key (model + defaultable base URL) — the same aiCredsReady rule
+  // the page banners use, so badge and banner can never disagree about "no AI key".
+  const missingKey = rows.some(r => !aiCredsReady(r.creds));
+  const misplaced = missingKey ? misplacedAiCreds(primary.creds.provider) : [];
+  // Ollama has two half-configured states that the generic "no key" line cannot describe: a
+  // cloud endpoint with no key, and a (cloud or local) provider with no model chosen.
+  const primaryIssue = primary.creds.provider === "ollama" ? ollamaReadinessIssue(primary.creds) : "";
+  const summary = !aiCredsReady(primary.creds)
     ? t("seoModelBadgeNoKey")
     : `${providerName(primary.creds.provider)} · ${primary.creds.model || t("seoModelBadgeProviderDefault")}`;
 
@@ -96,13 +111,32 @@ export default function AiModelBadge({ pathname }: { pathname: string }) {
             {t("seoModelBadgePanelTitle")}
           </div>
 
+          {/* The mismatch the banners could not explain: a key exists, just under another
+              provider than the active one. Name the holder so the fix is one look away. */}
+          {missingKey && primaryIssue && misplaced.length === 0 && (
+            <div style={{ fontSize: "11px", lineHeight: 1.5, color: "#F59E0B", background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.3)", borderRadius: "8px", padding: "8px 10px", marginBottom: "10px" }}>
+              {primaryIssue === "model" ? t("seoBadgeOllamaNoModel") : t("seoBadgeOllamaCloudKey")}
+            </div>
+          )}
+
+          {misplaced.length > 0 && (
+            <div style={{ fontSize: "11px", lineHeight: 1.5, color: "#F59E0B", background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.3)", borderRadius: "8px", padding: "8px 10px", marginBottom: "10px" }}>
+              {t("seoModelBadgeNoKey")}{" "}
+              {t("seoBadgeMisplacedFound").replace("{names}", misplaced.map((m) => m.name).join(", "))}{" "}
+              {t("seoBadgeMisplacedFix").replace("{active}", providerName(primary.creds.provider))}
+              {primary.creds.provider === "ollama" && !primary.creds.model
+                ? ` ${t("seoBadgeOllamaModelHint")}`
+                : ""}
+            </div>
+          )}
+
           {rows.map(({ task, creds }) => (
             <div key={task.id} style={{ padding: "8px 0", borderTop: "1px solid var(--color-border)" }}>
               <div style={{ fontSize: "12.5px", fontWeight: 700, color: "var(--color-text-primary)" }}>{t(task.labelKey as never)}</div>
               <div style={{ fontSize: "11px", color: "var(--color-text-secondary)", lineHeight: 1.5, margin: "2px 0 5px" }}>
                 {t(task.descKey as never)}
               </div>
-              {creds.apiKey ? (
+              {aiCredsReady(creds) ? (
                 <div style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
                   <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--color-text-primary)" }}>
                     {providerName(creds.provider)}
@@ -115,7 +149,13 @@ export default function AiModelBadge({ pathname }: { pathname: string }) {
                   </span>
                 </div>
               ) : (
-                <div style={{ fontSize: "12px", fontWeight: 600, color: "#F59E0B" }}>{t("seoModelBadgeNoKey")}</div>
+                <div style={{ fontSize: "12px", fontWeight: 600, color: "#F59E0B" }}>
+                  {creds.provider === "ollama"
+                    ? (ollamaReadinessIssue(creds) === "model"
+                      ? t("seoBadgeTaskOllamaNoModel")
+                      : t("seoBadgeTaskOllamaCloudKey"))
+                    : t("seoModelBadgeNoKey")}
+                </div>
               )}
             </div>
           ))}

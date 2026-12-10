@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo, useRef, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { signIn } from "next-auth/react";
 import {
   Search, EyeOff, Star, ExternalLink,
   ArrowUpDown, SlidersHorizontal, 
@@ -17,6 +18,7 @@ import { usePrivacy } from "@/lib/PrivacyContext";
 import { useLanguage } from "@/lib/i18n/LanguageProvider";
 import { useHealthStatus } from "@/components/SiteHealthPanel";
 import { loadSyncedAt, rememberSyncedAt, fetchSyncState, watchSync, type SyncState } from "@/lib/syncedAt";
+import { formatLastSuccessStamp, lastSuccessState } from "@/lib/gscSyncHealth";
 import { marketFor } from "@/lib/seo/market";
 import { usePersistedState, isGscPeriod, isIsoDate, isSearchType } from "@/lib/usePersistedState";
 import { getAhrefsDrKey } from "@/lib/seo/keys";
@@ -74,6 +76,8 @@ type SiteRow = {
   tags?: string | null;
   market?: string | null;
   archivedAt?: string | null;
+  /** ISO time of this property's last successful GSC sync (not the newest metric date). */
+  lastGscSyncAt?: string | null;
   pinned?: boolean;
   hidden?: boolean;
   siteDbId?: string | null;
@@ -702,6 +706,14 @@ function PortfolioPageContent() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
   const [syncedAt, setSyncedAt] = useState<Date | null>(null);
   const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  // Set when a run synced some sites but errored on others: the count for the soft banner.
+  const [syncPartial, setSyncPartial] = useState<number | null>(null);
+  // Hostnames of the properties the last run errored on, and the filter the banner's text
+  // toggles: with a few hundred cards, hunting the one stale badge by scrolling is not a
+  // user's job. The list comes from the server (fresh run, or the persisted outcome after a
+  // restart), so the filter works on a dashboard opened long after the sync finished.
+  const [syncFailedHosts, setSyncFailedHosts] = useState<string[]>([]);
+  const [syncFailedOnly, setSyncFailedOnly] = useState(false);
 
   // Asked of the server rather than of localStorage, so the label reflects the instance's last
   // sync rather than the last one this particular browser happened to watch finish. See
@@ -793,23 +805,48 @@ function PortfolioPageContent() {
   // tab that started it.
   const settleSync = (s: SyncState) => {
     refetchPortfolio();
-    if (s.needsReauth) {
+    // A revoked token stays on screen. The old path treated "some sites synced" and
+    // "completed with errors" as success, then cleared the warning after half a minute —
+    // which is how a dead refresh token looked like a finished sync.
+    const authDead = s.needsReauth || s.failureKind === "reauth";
+    const errors = (s.accountErrors ?? 0) + (s.siteErrors ?? 0);
+    const syncedSome = (s.sitesSynced ?? 0) > 0;
+    if (authDead) {
       setSyncStatus("reauth");
       setSyncWarning("reauth");
-      setTimeout(() => setSyncStatus("idle"), 30_000);
-    } else if (s.accountErrors > 0 && s.sitesSynced === 0) {
-      setSyncStatus("error");
-      setSyncWarning("error");
-      setTimeout(() => setSyncStatus("idle"), 30_000);
-    } else {
-      // The server's completion time, not this tab's clock — the tab only hears about it on the
-      // next poll, up to fifteen seconds later.
-      const at = s.completedAt ?? new Date();
-      setSyncedAt(at);
-      rememberSyncedAt(at);
-      setSyncStatus("done");
-      setTimeout(() => setSyncStatus("idle"), 5_000);
+      setSyncPartial(null);
+      setSyncFailedHosts([]);
+      setSyncFailedOnly(false);
+      return;
     }
+    if (errors > 0 && !syncedSome) {
+      // Nothing synced at all — a real failure, the hard banner is honest here.
+      setSyncStatus("error");
+      setSyncWarning(s.failureKind === "quota" ? "quota" : s.failureKind === "network" ? "network" : "error");
+      setSyncPartial(null);
+      setSyncFailedHosts([]);
+      setSyncFailedOnly(false);
+      return;
+    }
+    if (errors > 0) {
+      // Partial success: most of the portfolio updated, a few sites hit a rate limit or a
+      // flaky property. "Sync failed" over a wall of fresh cards is the lie; name the count.
+      setSyncPartial(errors);
+      setSyncFailedHosts(s.failedSites ?? []);
+    } else {
+      setSyncPartial(null);
+      // A clean run ends the hunt: an active "didn't update" filter over an empty list would
+      // show zero cards with no explanation.
+      setSyncFailedHosts([]);
+      setSyncFailedOnly(false);
+    }
+    // The server's completion time, not this tab's clock — the tab only hears about it on the
+    // next poll, up to fifteen seconds later.
+    const at = s.completedAt ?? s.lastSuccessAt ?? new Date();
+    setSyncedAt(at);
+    rememberSyncedAt(at);
+    setSyncStatus("done");
+    setTimeout(() => setSyncStatus("idle"), 5_000);
   };
 
   const stopWatch = useRef<(() => void) | null>(null);
@@ -819,6 +856,7 @@ function PortfolioPageContent() {
     if (syncStatus === "syncing") return;
     setSyncStatus("syncing");
     setSyncWarning(null);
+    setSyncPartial(null);
 
     // Also refresh the live Bing/Yandex portfolios so "Sync" updates every engine at once
     // and their tabs are ready (no per-tab reload). Runs in parallel with the GSC sync.
@@ -839,10 +877,17 @@ function PortfolioPageContent() {
   useEffect(() => {
     let cancelled = false;
     fetchSyncState().then(s => {
-      if (cancelled || !s?.syncing) return;
-      setSyncStatus("syncing");
-      stopWatch.current?.();
-      stopWatch.current = watchSync(settleSync, () => setSyncStatus("idle"));
+      if (cancelled || !s) return;
+      if (s.syncing) {
+        setSyncStatus("syncing");
+        stopWatch.current?.();
+        stopWatch.current = watchSync(settleSync, () => setSyncStatus("idle"));
+        return;
+      }
+      // A failure stored from the last run (including one that happened before this
+      // process restarted) is shown immediately. Waiting for the next click is how
+      // four days of invalid_grant went unnoticed.
+      if (s.needsReauth || s.accountErrors > 0 || s.siteErrors > 0) settleSync(s);
     });
     return () => { cancelled = true; };
     // settleSync closes over setState functions and refetchPortfolio, all of which are recreated
@@ -952,6 +997,7 @@ function PortfolioPageContent() {
     !!activeTag,
     !!activeMarket,
     uptimeFilter !== "all",
+    syncFailedOnly,
   ].filter(Boolean).length;
 
   // Fetch Ahrefs DR for all dashboard domains (chunked; server caches 7 days).
@@ -1040,6 +1086,20 @@ function PortfolioPageContent() {
     return activeMarket === "__unknown__" ? m === null : m === activeMarket;
   };
 
+  // The sync error list names GSC properties ("example.com", "www.example.com", occasionally
+  // still carrying a protocol or an sc-domain: prefix); the cards are keyed by s.url. One
+  // normaliser on both sides keeps the "didn't update" membership test honest.
+  const normHost = (h: string) =>
+    h.toLowerCase().trim().replace("sc-domain:", "").replace(/^https?:\/\//, "").replace(/\/$/, "").replace(/^www\./, "");
+  const syncFailedSet = useMemo(() => new Set(syncFailedHosts.map(normHost)), [syncFailedHosts]);
+  // Fallback for outcomes recorded before the failed-site list existed: the banner's own text
+  // points at the card badges, so the same signal — last successful sync older than 48h, or
+  // never — stands in for the exact list until the next run writes one.
+  const syncStaleIds = useMemo(
+    () => new Set(sites.filter(s => lastSuccessState(s.lastGscSyncAt ?? null) !== "fresh").map(s => s.id)),
+    [sites],
+  );
+
   const filtered = sitesWithData
     .filter(s => {
       const domain = getDomain(s.url).toLowerCase();
@@ -1051,6 +1111,16 @@ function PortfolioPageContent() {
       if (branded === "nonbranded" && brandedRatio(s.url) >= 0.45) return false;
       if (activeTag && !(siteTags[s.id] || []).includes(activeTag)) return false;
       if (activeMarket && !marketMatch(s)) return false;
+      // "Didn't update" filter, toggled from the sync banner: keep only the cards the last
+      // GSC run errored on — the exact host list when the run recorded one, otherwise the
+      // stale-badge set the banner's text refers to. Google tab only: the host list is
+      // GSC-specific, so on the Bing/Yandex walls it would match nothing and empty the grid.
+      if (engine === "google" && syncFailedOnly) {
+        const keep = syncFailedHosts.length > 0
+          ? syncFailedSet.has(normHost(domain))
+          : syncStaleIds.has(s.id);
+        if (!keep) return false;
+      }
       // Uptime status filter: down/up strictly; "issues" = offline or slow. Sites without a
       // monitor (no badge) survive only under "all" — not being watched is not a status.
       if (uptimeFilter !== "all") {
@@ -1190,7 +1260,10 @@ function PortfolioPageContent() {
     setArchiveBusy(id);
     try {
       const res = await fetch(`/api/gsc/sites?id=${encodeURIComponent(id)}`, { method: "DELETE" });
-      if (res.ok) setSites(prev => prev.filter(s => s.id !== id));
+      // 404 = the row is already gone (deleted from another tab, or a double click got two
+      // requests past the disabled button before the re-render). The goal state is reached —
+      // take the card off the wall instead of leaving a row whose every retry 404s again.
+      if (res.ok || res.status === 404) setSites(prev => prev.filter(s => s.id !== id));
     } catch { /* no-op: the row stays, user can retry */ }
     finally { setArchiveBusy(null); }
   };
@@ -1745,6 +1818,39 @@ function PortfolioPageContent() {
           </div>
         </div>
 
+        {/* Last successful GSC sync — not the newest DailyMetric date. GSC data lags 2–3 days,
+            so a metric date would go yellow every morning on a healthy site.
+            SHOWN ONLY WHEN SOMETHING IS WRONG: a fresh sync is the normal state, and the Sync
+            button already carries the portfolio-wide timestamp — repeating it on every card is
+            noise on a large portfolio. The badge's job is to point at the one site whose sync
+            is stale (48h) or never happened. */}
+        {engine === "google" && (() => {
+          const at = site.lastGscSyncAt ?? null;
+          const state = lastSuccessState(at);
+          if (state === "fresh") return null;
+          const label = state === "never" || at == null
+            ? t("dashLastSuccessNever")
+            : t("dashLastSuccessAt").replace("{time}", formatLastSuccessStamp(new Date(at)));
+          return (
+            <div
+              title={t("dashLastSuccessHint")}
+              style={{
+                alignSelf: "flex-start",
+                fontSize: "10px",
+                fontWeight: 700,
+                lineHeight: 1.3,
+                padding: "2px 6px",
+                borderRadius: "4px",
+                background: "rgba(245,158,11,0.16)",
+                color: "#F59E0B",
+                border: "1px solid rgba(245,158,11,0.45)",
+              }}
+            >
+              {label}
+            </div>
+          );
+        })()}
+
         {/* Chart */}
         <MultiMetricChart data={site.data} activeMetrics={activeMetrics} prevTrend={prevTrend && comparison !== "disabled"} candles={chartTypePref === "candle"} />
 
@@ -2071,24 +2177,68 @@ function PortfolioPageContent() {
       </div>
 
       {/* ── Sync warning banner ── */}
-      {syncWarning && (
-        <div style={{ margin: "8px 0 0", padding: "10px 16px", borderRadius: "10px", background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.25)", display: "flex", alignItems: "center", gap: "10px" }}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+      {(syncWarning || (syncPartial != null && !syncWarning)) && (
+        <div style={{
+          margin: "8px 0 0", padding: "10px 16px", borderRadius: "10px",
+          background: syncWarning === "reauth" ? "rgba(239,68,68,0.08)" : "rgba(245,158,11,0.10)",
+          border: `1px solid ${syncWarning === "reauth" ? "rgba(239,68,68,0.25)" : "rgba(245,158,11,0.40)"}`,
+          display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap",
+        }}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={syncWarning === "reauth" ? "#EF4444" : "#D97706"} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
             <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
           </svg>
-          <div style={{ flex: 1 }}>
+          <div style={{ flex: "1 1 220px", display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
             {syncWarning === "reauth" ? (
               <>
-                <span style={{ fontSize: "13px", fontWeight: 600, color: "#EF4444" }}>{t("dashSyncFailedReauth")}</span>
-                <span style={{ fontSize: "12px", color: "var(--color-text-secondary)", marginLeft: "6px" }}>
-                  {t("dashGoToSettings1")} <a href="/settings" style={{ color: "#3B82F6", textDecoration: "underline" }}>{t("navSettings")}</a> {t("dashGoToSettings2")}
-                </span>
+                <span style={{ fontSize: "13px", fontWeight: 700, color: "#EF4444" }}>{t("dashSyncAuthExpired")}</span>
+                <button
+                  type="button"
+                  onClick={() => signIn("google", { callbackUrl: "/" })}
+                  style={{
+                    padding: "6px 12px", borderRadius: "8px", border: "1px solid #EF4444",
+                    background: "#EF4444", color: "#fff", fontSize: "12px", fontWeight: 700,
+                    cursor: "pointer", whiteSpace: "nowrap",
+                  }}
+                >
+                  {t("dashSyncReauth")}
+                </button>
               </>
+            ) : syncPartial != null && !syncWarning ? (
+              // The partial-failure text is itself the action: one click filters the wall down
+              // to the sites this run failed on. As a plain <span> it names a number and leaves
+              // the hunt through three hundred cards to the user. Clickable when either signal
+              // exists: the exact host list from the run, or — for outcomes persisted before the
+              // list was recorded — the stale-badge cards the text itself points at.
+              (syncFailedHosts.length > 0 || syncStaleIds.size > 0) ? (
+                <button
+                  type="button"
+                  onClick={() => setSyncFailedOnly(v => !v)}
+                  title={t("dashSyncPartialShow")}
+                  style={{
+                    background: "none", border: "none", cursor: "pointer", padding: 0,
+                    fontSize: "13px", fontWeight: 700, color: "#B45309", textAlign: "left",
+                    textDecoration: syncFailedOnly ? "none" : "underline",
+                    textDecorationStyle: "dotted",
+                    textUnderlineOffset: "3px",
+                  }}
+                >
+                  {t("dashSyncPartial").replace("{n}", String(syncPartial))}
+                  {!syncFailedOnly && <span style={{ fontWeight: 500 }}> · {t("dashSyncPartialShow")}</span>}
+                </button>
+              ) : (
+                <span style={{ fontSize: "13px", fontWeight: 700, color: "#B45309" }}>
+                  {t("dashSyncPartial").replace("{n}", String(syncPartial))}
+                </span>
+              )
             ) : (
-              <span style={{ fontSize: "13px", fontWeight: 600, color: "#EF4444" }}>{t("dashSyncErrorsLog")}</span>
+              <span style={{ fontSize: "13px", fontWeight: 700, color: "#B45309" }}>
+                {syncWarning === "quota" ? t("dashSyncFailedQuota")
+                  : syncWarning === "network" ? t("dashSyncFailedNetwork")
+                  : t("dashSyncFailedGeneric")}
+              </span>
             )}
           </div>
-          <button onClick={() => setSyncWarning(null)} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--color-text-secondary)", padding: "2px" }}>
+          <button onClick={() => { setSyncWarning(null); setSyncPartial(null); }} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--color-text-secondary)", padding: "2px" }}>
             <X size={14} />
           </button>
         </div>
@@ -2101,6 +2251,12 @@ function PortfolioPageContent() {
             <FilterChip
               label={`🏷 ${activeTag}`}
               onRemove={() => setActiveTag(null)}
+            />
+          )}
+          {syncFailedOnly && (
+            <FilterChip
+              label={`⚠ ${t("dashFilterSyncFailed")}: ${syncFailedHosts.length > 0 ? syncFailedSet.size : syncStaleIds.size}`}
+              onRemove={() => setSyncFailedOnly(false)}
             />
           )}
           {branded !== "all" && (

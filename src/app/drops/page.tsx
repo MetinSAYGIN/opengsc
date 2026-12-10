@@ -15,6 +15,7 @@ import { watchAcceleration } from "@/lib/drops/watch";
 // because "even the name wasn't changed under the flip" is visible before anything is stored.
 import { scanDomainName } from "@/lib/drops/toxicity/markers";
 import { usePersistedState } from "@/lib/usePersistedState";
+import { acquiredGroupName } from "@/lib/drops/acquiredGroup";
 import { getMetricsCreds } from "@/lib/seo/metricsClient";
 import { drSeriesText, type DrPoint } from "@/components/DrSparkline";
 import BacklinkProfile from "@/components/BacklinkProfile";
@@ -157,15 +158,33 @@ const TOX_META: Record<string, { key: string; color: string }> = {
 };
 
 const isPageSize = (v: unknown): boolean => typeof v === "number" && PAGE_SIZES.includes(v);
+// "" = all, "none" = the working pile, anything else is a cuid naming one folder. A stored id
+// of a folder that has since been deleted is accepted here and snapped back to "none" once the
+// folder list loads — validating against the list itself would need the list before the read.
+const isGroupFilterValue = (v: unknown): v is string =>
+  v === "" || v === "none" || (typeof v === "string" && /^[a-z0-9]{20,32}$/.test(v));
 
 /** One rendered table fragment: either a group's header row or a candidate row. */
-type Segment = { kind: "group"; id: string; name: string; pageRows: number; pageSelected: number } | { kind: "row"; r: Candidate; stripe: number };
+type Segment =
+  | { kind: "group"; id: string; name: string; pageRows: number; pageSelected: number; total: number }
+  | { kind: "row"; r: Candidate; stripe: number }
+  /** The tail of a group section: "show more" while rows remain, a spinner while loading. */
+  | { kind: "more"; id: string; loaded: number; total: number; loading: boolean }
+  /** The header of the ungrouped pile under the groups — the part the pager walks. */
+  | { kind: "pile"; total: number };
+
+/** Rows a group section loads at a time (and adds per "show more"). */
+const GROUP_SLICE = 100;
+/** One loaded group section in "all groups" mode. */
+type GroupSlice = { rows: Candidate[]; total: number; loading: boolean };
 
 /** Mirrors EXCLUDE_MAX in lib/drops/store: the server refuses a longer exclusion list. */
 const EXCLUDE_MAX = 500;
+/** Mirrors IDS_MAX in lib/drops/store: a bulk ids payload past this is refused with a sentence. */
+const IDS_MAX = 10_000;
 
 export default function DropsPage() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const tr = (k: string) => t(k as never) as string;
 
   // Top-level tab: the catalogue vs the activation of what it produced. URL-addressable
@@ -205,9 +224,23 @@ export default function DropsPage() {
 
   const [runs, setRuns] = useState<Run[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
+  /** The working pile — rows in no folder at all. The catalogue opens on it, so its size
+   *  belongs next to the folders' counts in the select, before anything is clicked. */
+  const [ungrouped, setUngrouped] = useState<number | null>(null);
   const [rows, setRows] = useState<Candidate[]>([]);
+  /** Every row the filter matches — groups and pile together. Selection and labels use it. */
   const [total, setTotal] = useState(0);
+  /** What the pager walks: the whole result normally, only the ungrouped pile in "all groups". */
+  const [listTotal, setListTotal] = useState(0);
+  /** Per-group counts under the current filter ("none" = the pile); null outside "all groups". */
+  const [groupCountsF, setGroupCountsF] = useState<Record<string, number> | null>(null);
+  /** Group sections' own rows in "all groups" — loaded per group, outside the pager. */
+  const [groupRows, setGroupRows] = useState<Record<string, GroupSlice>>({});
+  /** Bumped on every successful list load, so the open group sections reload with it. */
+  const [listVersion, setListVersion] = useState(0);
   const [counts, setCounts] = useState<Record<string, number>>({});
+  /** Every zone in the catalogue with its size — the zone filter's options, from the server. */
+  const [zoneList, setZoneList] = useState<Record<string, number>>({});
   const [notMigrated, setNotMigrated] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -228,15 +261,20 @@ export default function DropsPage() {
   const [tfMin, setTfMin] = useState("");
   const [noVetoOnly, setNoVetoOnly] = useState(false);
   const [tfMax, setTfMax] = useState("");
-  const [groupId, setGroupId] = useState("");
+  // The folder filter, remembered per browser. It opens on "all folders": a default that hid
+  // folders ("no folder", a9632dc) made whole folders vanish with nothing on screen saying why.
+  // The folder chips in the filter panel show every folder with its size, so the pile is one
+  // click away and whichever folder is picked is always visible.
+  const [groupId, setGroupId] = usePersistedState<string>("dropsGroupFilter", "", isGroupFilterValue);
   const [orderBy, setOrderBy] = useState<SortField>("score");
   const [orderDir, setOrderDir] = useState<"asc" | "desc">("desc");
   const [pageSize, setPageSize] = usePersistedState<number>("dropsPageSize", 50, isPageSize);
   const [offset, setOffset] = useState(0);
 
   // Selection is ONE flat set of row ids, and every control adds to or removes from it:
-  // a row checkbox its own row, a group checkbox exactly its group's rows (fetched by id, so
-  // rows on other pages select too), the header tri-state the page and then the whole filter.
+  // a row checkbox its own row, a group checkbox exactly its group's rows (fetched by id, in
+  // slices, so rows on other pages — and folders of any size — select too), the header
+  // tri-state the page and then the whole filter.
   // No scope ever clears another — "check the group" must not uncheck anything else, which the
   // previous mutually-exclusive design did and the user rightly called a data trap.
   //
@@ -256,13 +294,30 @@ export default function DropsPage() {
    */
   const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
 
-  /** Every id of a group, from the server — a group checkbox owns the whole group, all pages. */
+  /** Every id of a group, from the server — a group checkbox owns the whole group, all pages,
+   *  at any size: the walk pages through the list in server-sized slices until `total` says the
+   *  folder is fully collected. A folder of 5 000 is 10 requests, not a refusal. */
   const fetchGroupIds = async (gid: string): Promise<string[]> => {
-    const res = await fetch(`/api/drops/candidates?groupId=${encodeURIComponent(gid)}&limit=500&orderBy=domain&order=asc`, { cache: "no-store" });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body?.error || "group_failed");
-    if ((body.total ?? 0) > 500) throw new Error(tr("dropsGroupTooBig"));
-    return ((body.rows ?? []) as { id: string }[]).map(r => r.id);
+    const ids: string[] = [];
+    let offset = 0;
+    for (;;) {
+      // Under the current filter: the checkbox sits on a section that shows only matching rows,
+      // so it selects exactly those — never the group's rows the filter is hiding.
+      const p = listParams();
+      p.delete("ungrouped");
+      p.set("groupId", gid); p.set("limit", "500"); p.set("offset", String(offset));
+      p.set("orderBy", "domain"); p.set("order", "asc");
+      const res = await fetch(`/api/drops/candidates?${p}`, { cache: "no-store" });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body?.error || "group_failed");
+      const page = ((body.rows ?? []) as { id: string }[]).map(r => r.id);
+      ids.push(...page);
+      // A shrinking folder (rows deleted mid-walk) ends on an empty page; a growing one ends at
+      // the total the server last reported — a row or two newer than that simply is not in this
+      // click, and the marker self-heals on the next.
+      if (!page.length || ids.length >= (body.total ?? 0)) return ids;
+      offset += page.length;
+    }
   };
 
   // Which row's donor profile is expanded under the table.
@@ -350,7 +405,14 @@ export default function DropsPage() {
   /** Collapsed group headers. Session-only on purpose: a stray click on "+/−" must heal on
    * refresh, not survive it — a persisted collapse once read as "the table lost its rows". */
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const toggleCollapsed = (id: string) => setCollapsed(prev => ({ ...prev, [id]: !prev[id] }));
+  const toggleCollapsed = (id: string) => {
+    const willCollapse = !collapsed[id];
+    collapsedRef.current = { ...collapsed, [id]: willCollapse };
+    setCollapsed(prev => ({ ...prev, [id]: willCollapse }));
+    // A section collapsed at the last list load was skipped by it — re-pull on opening, so it
+    // never shows rows from an older filter.
+    if (!willCollapse && sectioned) void loadGroupRows(id, Math.max(GROUP_SLICE, groupRows[id]?.rows.length ?? 0));
+  };
 
   /** The group whose id list is in flight. One click at a time: a second click landing before
    * the fetch resolves would apply a stale `full` and undo the first. */
@@ -522,7 +584,8 @@ export default function DropsPage() {
     try {
       const res = await fetch("/api/drops/groups", { cache: "no-store" });
       const body = await res.json();
-      if (Array.isArray(body)) setGroups(body);
+      if (Array.isArray(body?.groups)) setGroups(body.groups);
+      if (typeof body?.ungrouped === "number") setUngrouped(body.ungrouped);
     } catch { /* the group filter is a convenience; its failure must not blank the table */ }
   }, []);
 
@@ -544,28 +607,118 @@ export default function DropsPage() {
     ...(groupId === "none" ? { ungrouped: "1" } : {}),
   }), [drMin, drMax, drNullOnly, refMin, refMax, tfMin, tfMax, noVetoOnly, groupId]);
 
+  // "All groups" is sectioned: every group is its own section with its own rows (loaded per
+  // group, "show more" inside it), and the pager walks only the ungrouped pile under them. A
+  // single paged list, even ordered group-first, put a group past a big one onto page 2 — a
+  // 224-row group plus a 200-row page was enough to make "Куплено" vanish from page 1.
+  const sectioned = groupId === "";
+
+  /** The filter + sort as list query params, without paging. One builder for the pile and
+   *  for every group section, so they can never disagree about what the filter means. */
+  const listParams = useCallback(() => {
+    const p = new URLSearchParams({ orderBy, order: orderDir });
+    if (runId) p.set("runId", runId);
+    if (stage) p.set("stage", stage);
+    if (tld.trim()) p.set("tld", tld.trim());
+    if (q.trim()) p.set("q", q.trim());
+    if (watched) p.set("watched", watched);
+    for (const [k, v] of Object.entries(numericFilterParams)) p.set(k, v);
+    return p;
+  }, [runId, stage, tld, q, watched, numericFilterParams, orderBy, orderDir]);
+
   const loadRows = useCallback(async () => {
     setLoading(true);
     try {
-      const p = new URLSearchParams({ limit: String(pageSize), offset: String(offset), orderBy, order: orderDir });
-      if (runId) p.set("runId", runId);
-      if (stage) p.set("stage", stage);
-      if (tld.trim()) p.set("tld", tld.trim());
-      if (q.trim()) p.set("q", q.trim());
-      if (watched) p.set("watched", watched);
-      for (const [k, v] of Object.entries(numericFilterParams)) p.set(k, v);
+      const p = listParams();
+      p.set("limit", String(pageSize));
+      p.set("offset", String(offset));
+      if (sectioned) { p.set("ungrouped", "1"); p.set("groupCounts", "1"); }
       const res = await fetch(`/api/drops/candidates?${p}`, { cache: "no-store" });
       const body = await res.json();
-      if (body?.notMigrated) { setNotMigrated(true); setRows([]); setTotal(0); return; }
+      if (body?.notMigrated) { setNotMigrated(true); setRows([]); setTotal(0); setListTotal(0); return; }
       setRows(Array.isArray(body.rows) ? body.rows : []);
-      setTotal(body.total ?? 0);
+      setListTotal(body.total ?? 0);
+      if (sectioned && body.groupCounts && typeof body.groupCounts === "object") {
+        const gc = body.groupCounts as Record<string, number>;
+        setGroupCountsF(gc);
+        setTotal(Object.values(gc).reduce((a, b) => a + b, 0));
+      } else {
+        setGroupCountsF(null);
+        setGroupRows({});
+        setTotal(body.total ?? 0);
+      }
       setCounts(body.counts ?? {});
+      if (body.zones && typeof body.zones === "object") setZoneList(body.zones);
+      setListVersion(v => v + 1);
     } catch {
       setRows([]);
     } finally {
       setLoading(false);
     }
-  }, [runId, stage, tld, q, watched, numericFilterParams, orderBy, orderDir, pageSize, offset]);
+  }, [listParams, sectioned, pageSize, offset]);
+
+  /** Load (or reload) one group section's first `want` rows under the current filter. */
+  const loadGroupRows = useCallback(async (gid: string, want: number) => {
+    setGroupRows(prev => ({ ...prev, [gid]: { rows: prev[gid]?.rows ?? [], total: prev[gid]?.total ?? 0, loading: true } }));
+    try {
+      const got: Candidate[] = [];
+      let total = 0;
+      // The route caps a page at 500; a section opened that far walks in server-sized pages.
+      while (got.length < want) {
+        const p = listParams();
+        p.set("groupId", gid);
+        p.set("limit", String(Math.min(500, want - got.length)));
+        p.set("offset", String(got.length));
+        const res = await fetch(`/api/drops/candidates?${p}`, { cache: "no-store" });
+        const body = await res.json();
+        if (!res.ok) throw new Error(body?.error || "group_failed");
+        const page = Array.isArray(body.rows) ? (body.rows as Candidate[]) : [];
+        total = body.total ?? 0;
+        got.push(...page);
+        if (!page.length || got.length >= total) break;
+      }
+      setGroupRows(prev => ({ ...prev, [gid]: { rows: got, total, loading: false } }));
+    } catch {
+      setGroupRows(prev => ({ ...prev, [gid]: { rows: prev[gid]?.rows ?? [], total: prev[gid]?.total ?? 0, loading: false } }));
+    }
+  }, [listParams]);
+
+  // Every list load re-pulls the open group sections, keeping how far each was expanded. The
+  // lengths are read through a ref so this runs once per load, not once per section update.
+  const groupRowsRef = useRef(groupRows);
+  groupRowsRef.current = groupRows;
+  const collapsedRef = useRef<Record<string, boolean>>({});
+  useEffect(() => {
+    if (!sectioned || !groupCountsF) return;
+    for (const [gid, n] of Object.entries(groupCountsF)) {
+      if (gid === "none" || n <= 0 || collapsedRef.current[gid]) continue;
+      void loadGroupRows(gid, Math.max(GROUP_SLICE, groupRowsRef.current[gid]?.rows.length ?? 0));
+    }
+    // listVersion is the trigger; groupCountsF arrives in the same batch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listVersion]);
+
+  /** Every row on screen: the open group sections, then the pile page. Bulk "visible" actions,
+   *  auto-DR and the header checkbox all read this, not just the pile. */
+  const visibleRows = useMemo(() => {
+    if (!sectioned) return rows;
+    const out: Candidate[] = [];
+    for (const g of groups) {
+      if (collapsed[g.id]) continue;
+      out.push(...(groupRows[g.id]?.rows ?? []));
+    }
+    return [...out, ...rows];
+  }, [sectioned, rows, groups, groupRows, collapsed]);
+
+  /** Apply a row patch to the pile and to every loaded group section alike. */
+  const patchRows = useCallback((fn: (r: Candidate) => Candidate) => {
+    setRows(prev => prev.map(fn));
+    setGroupRows(prev => {
+      const n: Record<string, GroupSlice> = {};
+      for (const [k, v] of Object.entries(prev)) n[k] = { ...v, rows: v.rows.map(fn) };
+      return n;
+    });
+  }, []);
 
   // The rule guards against a setState that cascades a second render before paint. This one
   // cannot: every state write inside `loadRuns` happens after an awaited fetch, several ticks
@@ -587,7 +740,7 @@ export default function DropsPage() {
   // before paint — the shape the set-state-in-effect rule actually worries about.
   useEffect(() => {
     if (notMigrated || enrichBusy || autoDrNoKey.current) return;
-    const targets = rows
+    const targets = visibleRows
       .filter(r => r.dr == null && !autoDrTried.current.has(r.domain))
       .map(r => r.domain);
     if (!targets.length) return;
@@ -606,20 +759,20 @@ export default function DropsPage() {
           if (body.keyFound === false) { autoDrNoKey.current = true; setDrKeyMissing(true); return; }
           const ratings = (body?.ratings ?? {}) as Record<string, number>;
           if (Object.keys(ratings).length && !cancelled) {
-            setRows(prev => prev.map(r => (ratings[r.domain] != null ? { ...r, dr: ratings[r.domain] } : r)));
+            patchRows(r => (ratings[r.domain] != null ? { ...r, dr: ratings[r.domain] } : r));
           }
         } catch { return; }
       }
     })();
     return () => { cancelled = true; };
-  }, [rows, enrichBusy, notMigrated]);
+  }, [visibleRows, enrichBusy, notMigrated, patchRows]);
 
   // DR history for the visible page — same one-ask-per-session batch shape as auto-DR. The
   // route is a pure local read (DrSnapshot), so it neither spends anything nor needs a key;
   // domains with no stored series are simply absent from the response.
   useEffect(() => {
     if (notMigrated) return;
-    const targets = [...new Set(rows.map(r => r.domain))].filter(d => !drHistTried.current.has(d));
+    const targets = [...new Set(visibleRows.map(r => r.domain))].filter(d => !drHistTried.current.has(d));
     if (!targets.length) return;
     targets.forEach(d => drHistTried.current.add(d));
     let cancelled = false;
@@ -633,7 +786,7 @@ export default function DropsPage() {
       } catch { /* decorative until it exists */ }
     })();
     return () => { cancelled = true; };
-  }, [rows, notMigrated]);
+  }, [visibleRows, notMigrated]);
 
   // Any filter change invalidates the current page number — page 4 of the old result set is not
   // page 4 of the new one, and staying there shows an empty table for a filter that has matches.
@@ -661,6 +814,19 @@ export default function DropsPage() {
       setExcludedIds(new Set());
       setFullGroups({});
     }
+  }
+
+  // The folder filter can be restored from storage with an id whose folder no longer exists
+  // (deleted in another tab, yesterday's session). A select whose value matches no option
+  // paints its first option while the filter still names the dead id — an empty table wearing
+  // "Без группы"'s face. Snap it back to the working pile the moment the folder list says so.
+  // Same render-time shape as the two keys above: an effect would commit one real request for
+  // a filter the select cannot even display.
+  const [lastGroupsKey, setLastGroupsKey] = useState("");
+  const groupsKey = groups.map(g => g.id).join("|");
+  if (groupsKey !== lastGroupsKey) {
+    setLastGroupsKey(groupsKey);
+    if (groupId !== "" && groupId !== "none" && !groups.some(g => g.id === groupId)) setGroupId("");
   }
 
   const sortClick = (field: SortField) => {
@@ -698,8 +864,8 @@ export default function DropsPage() {
   );
   const enrichTargets = () => {
     const base = selectAllFilter || selectedIds.size
-      ? rows.filter(r => isRowSelected(r.id)).map(r => r.domain)
-      : rows.map(r => r.domain);
+      ? visibleRows.filter(r => isRowSelected(r.id)).map(r => r.domain)
+      : visibleRows.map(r => r.domain);
     return [...new Set(base)];
   };
 
@@ -719,7 +885,7 @@ export default function DropsPage() {
       return;
     }
     const wasChecked = selectedIds.has(id);
-    const groupId = rows.find(r => r.id === id)?.groupId ?? null;
+    const groupId = visibleRows.find(r => r.id === id)?.groupId ?? null;
     setSelectedIds(prev => {
       const n = new Set(prev);
       if (n.has(id)) n.delete(id); else n.add(id);
@@ -908,7 +1074,7 @@ export default function DropsPage() {
     if (res.ok) setToxArmed(armed);
   }
 
-  async function runRegistryCheck(domains?: string[], filter?: Record<string, string>, exclude?: string[]) {
+  async function runRegistryCheck(scope: { domains?: string[]; filter?: Record<string, string>; exclude?: string[]; ids?: string[] } = {}) {
     if (checkBusy) return;
     checkStop.current = false;
     setCheckBusy(true); setError(""); setNotice("");
@@ -919,12 +1085,15 @@ export default function DropsPage() {
         const res = await fetch("/api/drops/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ runId: runId || undefined, domains, filter, exclude }),
+          body: JSON.stringify({ runId: runId || undefined, ...scope }),
         });
         const body = await res.json();
         if (!res.ok) {
           if (body?.error === "too_many_exclusions") {
             throw new Error(tr("dropsTooManyExclusions").replace("{n}", String(body?.max ?? EXCLUDE_MAX)));
+          }
+          if (body?.error === "too_many_ids") {
+            throw new Error(tr("dropsTooManyIds").replace("{n}", String(body?.max ?? IDS_MAX)));
           }
           throw new Error(body?.error || "check_failed");
         }
@@ -954,7 +1123,10 @@ export default function DropsPage() {
     kind: "dr" | "wayback" | "refs" | "tf",
     targets: string[],
     sliceSize: number,
-    step: (slice: string[]) => Promise<number>,
+    // A step may hand part of its slice back (`requeued`) — the wayback route stops at its
+    // deadline rather than run into the proxy's timeout, and the leftovers go to the back of
+    // the queue instead of being counted as done.
+    step: (slice: string[], queue: string[]) => Promise<number | { updated: number; requeued: number }>,
   ) {
     enrichStop.current = false;
     setEnrichBusy(kind); setError(""); setNotice("");
@@ -964,8 +1136,10 @@ export default function DropsPage() {
       for (let i = 0; i < targets.length; i += sliceSize) {
         if (enrichStop.current) break;
         const slice = targets.slice(i, i + sliceSize);
-        updated += await step(slice);
-        done += slice.length;
+        const out = await step(slice, targets);
+        const requeued = typeof out === "number" ? 0 : out.requeued;
+        updated += typeof out === "number" ? out : out.updated;
+        done += slice.length - requeued;
         setEnrichProgress({ done, total: targets.length, updated });
       }
       setNotice(enrichStop.current
@@ -1052,7 +1226,7 @@ export default function DropsPage() {
   }
 
   // Wayback is served by the app itself in bounded 12-domain slices (see the wayback route).
-  const enrichWayback = () => walkEnrichment("wayback", enrichTargets(), 12, async slice => {
+  const enrichWayback = () => walkEnrichment("wayback", enrichTargets(), 12, async (slice, queue) => {
     const res = await fetch("/api/drops/wayback", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domains: slice }),
@@ -1061,10 +1235,12 @@ export default function DropsPage() {
     if (!res.ok) throw new Error(body?.error || "wayback_failed");
     // A slice where the archive refused every domain is an answer, not a zero: saying
     // "updated 12" hides it, and staying silent hides the throttle the user cannot otherwise see.
-    if (body.updated === 0 && Number(body.throttled ?? 0) >= slice.length) {
+    const skipped: string[] = Array.isArray(body.skipped) ? body.skipped.filter((d: unknown): d is string => typeof d === "string") : [];
+    if (body.updated === 0 && Number(body.throttled ?? 0) >= slice.length - skipped.length) {
       throw new Error(tr("dropsHistoryErrThrottled"));
     }
-    return body.updated ?? 0;
+    queue.push(...skipped);
+    return { updated: body.updated ?? 0, requeued: skipped.length };
   });
 
   // The AI history pass: the reference tool's "Пересчитать данные + AI". Runs on hand-picked
@@ -1076,7 +1252,7 @@ export default function DropsPage() {
   const HISTORY_SLICE = 5;
   async function enrichHistory() {
     if (enrichBusy) return;
-    const targets = rows.filter(r => isRowSelected(r.id));
+    const targets = visibleRows.filter(r => isRowSelected(r.id));
     if (!targets.length) { setNotice(tr("dropsEnrichHistoryPick")); return; }
     if (!window.confirm(tr("dropsEnrichHistoryConfirm").replace("{n}", String(targets.length)))) { setNotice(tr("dropsEnrichCancelled")); return; }
     enrichStop.current = false;
@@ -1196,6 +1372,9 @@ export default function DropsPage() {
       ? { matchAll: true, action, filter: filterPayload(), ...(excludedIds.size ? { exclude: [...excludedIds] } : {}) }
       : { ids: [...selectedIds], action };
     if (action === "group") payload.groupId = targetGroupId;
+    // The server files bought rows into the "bought" group; on first use it is created under
+    // this interface language's name.
+    if (action === "acquire") payload.groupName = acquiredGroupName(language);
     try {
       const res = await fetch("/api/drops/candidates", {
         method: action === "delete" ? "DELETE" : "PATCH",
@@ -1208,6 +1387,9 @@ export default function DropsPage() {
         // arrive as a sentence rather than as "too_many_exclusions".
         if (body?.error === "too_many_exclusions") {
           throw new Error(tr("dropsTooManyExclusions").replace("{n}", String(body?.max ?? EXCLUDE_MAX)));
+        }
+        if (body?.error === "too_many_ids") {
+          throw new Error(tr("dropsTooManyIds").replace("{n}", String(body?.max ?? IDS_MAX)));
         }
         throw new Error(body?.error || "bulk_failed");
       }
@@ -1222,7 +1404,10 @@ export default function DropsPage() {
               ? tr("dropsGroupUpdated").replace("{n}", String(touched))
               : tr("dropsStarred").replace("{n}", String(touched)));
       clearSelection();
-      if (action === "group" || action === "ungroup") await loadGroups();
+      // Grouping moves rows between the folders and the working pile; deleting shrinks the
+      // pile itself. Both must refresh the counts the select reads, or "Без группы (N)" goes
+      // stale until the next full load.
+      if (action === "group" || action === "ungroup" || action === "delete" || action === "acquire") await loadGroups();
       await Promise.all([loadRows(), loadRuns()]);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1273,7 +1458,9 @@ export default function DropsPage() {
       const res = await fetch(`/api/drops/groups?id=${encodeURIComponent(id)}`, { method: "DELETE" });
       const body = await res.json();
       if (!res.ok) throw new Error(body?.error || "group_failed");
-      if (groupId === id) setGroupId("");
+      // The folder's rows fall back into the working pile (FK is SetNull) — pointing the filter
+      // there shows them where they actually are now, instead of the whole-catalogue view.
+      if (groupId === id) setGroupId("none");
       setFullGroups(prev => {
         if (!(id in prev)) return prev;
         const n = { ...prev };
@@ -1290,7 +1477,7 @@ export default function DropsPage() {
   /** One-row watch toggle — optimistic, like a star: the flag is the whole change. */
   async function toggleWatch(r: Candidate) {
     const next = !r.watched;
-    setRows(prev => prev.map(x => (x.id === r.id ? { ...x, watched: next } : x)));
+    patchRows(x => (x.id === r.id ? { ...x, watched: next } : x));
     try {
       const res = await fetch("/api/drops/candidates", {
         method: "PATCH", headers: { "Content-Type": "application/json" },
@@ -1298,7 +1485,7 @@ export default function DropsPage() {
       });
       if (!res.ok) throw new Error("watch_failed");
     } catch {
-      setRows(prev => prev.map(x => (x.id === r.id ? { ...x, watched: !next } : x)));
+      patchRows(x => (x.id === r.id ? { ...x, watched: !next } : x));
       setError(tr("dropsWatchFailed"));
     }
   }
@@ -1310,7 +1497,7 @@ export default function DropsPage() {
   // is precisely what this replaces.
   const allSelected = selectAllFilter
     ? excludedIds.size === 0
-    : rows.length > 0 && rows.every(r => selectedIds.has(r.id));
+    : visibleRows.length > 0 && visibleRows.every(r => selectedIds.has(r.id));
   const togglePage = () => {
     if (allSelected) clearSelection(); else selectAll();
   };
@@ -1339,11 +1526,32 @@ export default function DropsPage() {
   // from this server", which changes both the speed and the corroboration rate.
   const hasSocksProxy = proxies.some(p => p.enabled && p.kind === "socks5");
 
-  const zones = useMemo(() => [...new Set(rows.map(r => r.tld))].sort(), [rows]);
+  // From the server's zone counts, not from the rows on this page — a zone that only had rows
+  // on page 2 used to be missing from the list. The selected zone stays listed even at 0.
+  const zones = useMemo(
+    () => [...new Set([...Object.keys(zoneList), ...(tld.trim() ? [tld.trim()] : [])])].sort(),
+    [zoneList, tld],
+  );
+  const folderTotal = useMemo(
+    () => (ungrouped ?? 0) + groups.reduce((a, g) => a + (Number(g.count) || 0), 0),
+    [ungrouped, groups],
+  );
+
+  // How many filters are narrowing the table right now. "All folders" and "all stages" are the
+  // neutral positions; every other value counts, so the reset button says what it will undo.
+  const activeFilterCount = [
+    groupId !== "", stage !== "", q.trim() !== "", runId !== "", tld.trim() !== "", watched !== "",
+    drMin !== "" || drMax !== "" || drNullOnly, refMin !== "" || refMax !== "", tfMin !== "" || tfMax !== "", noVetoOnly,
+  ].filter(Boolean).length;
+  const resetAllFilters = () => {
+    setGroupId(""); setStage(""); setQ(""); setRunId(""); setTld(""); setWatchedFilter("");
+    setDrMin(""); setDrMax(""); setDrNullOnly(false); setRefMin(""); setRefMax("");
+    setTfMin(""); setTfMax(""); setNoVetoOnly(false);
+  };
   const totalAll = useMemo(() => Object.values(counts).reduce((a, b) => a + b, 0), [counts]);
-  const pageFrom = total === 0 ? 0 : offset + 1;
-  const pageTo = Math.min(offset + pageSize, total);
-  const lastPage = offset + pageSize >= total;
+  const pageFrom = listTotal === 0 ? 0 : offset + 1;
+  const pageTo = Math.min(offset + pageSize, listTotal);
+  const lastPage = offset + pageSize >= listTotal;
 
   const arrowFor = (field: SortField) =>
     orderBy === field ? (orderDir === "asc" ? "▲" : "▼") : "";
@@ -1356,6 +1564,32 @@ export default function DropsPage() {
    * header and hides its rows.
    */
   const segments = useMemo<Segment[]>(() => {
+    const segs: Segment[] = [];
+    let stripe = 0;
+    if (sectioned) {
+      // Every group that has a matching row, in the chips' order, ABOVE the pile — on every
+      // page of the pile, since the pager does not walk them.
+      for (const g of groups) {
+        const cnt = groupCountsF?.[g.id] ?? 0;
+        if (cnt <= 0) continue;
+        const slice = groupRows[g.id];
+        const rs = slice?.rows ?? [];
+        segs.push({
+          kind: "group", id: g.id, name: g.name, total: cnt,
+          pageRows: rs.length,
+          pageSelected: rs.filter(r => isRowSelected(r.id)).length,
+        });
+        if (collapsed[g.id]) continue;
+        for (const r of rs) segs.push({ kind: "row", r, stripe: stripe++ });
+        if (!slice || slice.loading || rs.length < cnt) {
+          segs.push({ kind: "more", id: g.id, loaded: rs.length, total: cnt, loading: !slice || slice.loading });
+        }
+      }
+      if (rows.length > 0 && segs.length > 0) segs.push({ kind: "pile", total: listTotal });
+      for (const r of rows) segs.push({ kind: "row", r, stripe: stripe++ });
+      return segs;
+    }
+    // A single group or the pile: the page is the list; a group header still marks its rows.
     const byGroup = new Map<string, Candidate[]>();
     const loose: Candidate[] = [];
     for (const r of rows) {
@@ -1366,16 +1600,12 @@ export default function DropsPage() {
         loose.push(r);
       }
     }
-    const orderOf = (gid: string) => {
-      const i = groups.findIndex(g => g.id === gid);
-      return i < 0 ? Number.MAX_SAFE_INTEGER : i;
-    };
-    const segs: Segment[] = [];
-    let stripe = 0;
-    for (const [gid, rs] of [...byGroup.entries()].sort((a, b) => orderOf(a[0]) - orderOf(b[0]))) {
+    for (const [gid, rs] of byGroup.entries()) {
+      const g = groups.find(x => x.id === gid);
       segs.push({
         kind: "group", id: gid,
-        name: rs[0]?.groupName || groups.find(g => g.id === gid)?.name || gid,
+        name: rs[0]?.groupName || g?.name || gid,
+        total: g?.count ?? rs.length,
         pageRows: rs.length,
         pageSelected: rs.filter(r => isRowSelected(r.id)).length,
       });
@@ -1383,7 +1613,7 @@ export default function DropsPage() {
     }
     for (const r of loose) segs.push({ kind: "row", r, stripe: stripe++ });
     return segs;
-  }, [rows, groups, collapsed, isRowSelected]);
+  }, [sectioned, rows, groups, groupRows, groupCountsF, listTotal, collapsed, isRowSelected]);
 
   return <div className="main-content" style={{ display: "flex", flexDirection: "column", gap: 16, paddingTop: 20, paddingBottom: 40 }}>
     <div style={{ display: "flex", alignItems: "flex-start", gap: 14, flexWrap: "wrap" }}>
@@ -1448,20 +1678,31 @@ export default function DropsPage() {
     <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "stretch" }}>
         {([
-          { n: 1, name: tr("dropsStepImportName"), state: stepState.anything > 0 ? tr("dropsStepDone").replace("{n}", stepState.anything.toLocaleString()) : tr("dropsStepWaiting") },
-          { n: 2, name: tr("dropsStepProxyName"), state: proxies.filter(p => p.enabled).length > 0 ? tr("dropsStepProxyOn").replace("{n}", String(proxies.filter(p => p.enabled).length)) : tr("dropsStepProxyOff") },
-          { n: 3, name: tr("dropsStepDnsName"), state: stepState.ingested > 0 ? tr("dropsStepQueued").replace("{n}", stepState.ingested.toLocaleString()) : tr("dropsStepClear") },
-          { n: 4, name: tr("dropsStepRegistryName"), state: stepState.dnsChecked > 0 ? tr("dropsStepQueued").replace("{n}", stepState.dnsChecked.toLocaleString()) : tr("dropsStepClear") },
-          { n: 5, name: tr("dropsStepResultName"), state: tr("dropsStepFound").replace("{n}", stepState.decided.toLocaleString()) },
+          { n: 1, stageFilter: "" as const, name: tr("dropsStepImportName"), state: stepState.anything > 0 ? tr("dropsStepDone").replace("{n}", stepState.anything.toLocaleString()) : tr("dropsStepWaiting") },
+          { n: 2, stageFilter: null, name: tr("dropsStepProxyName"), state: proxies.filter(p => p.enabled).length > 0 ? tr("dropsStepProxyOn").replace("{n}", String(proxies.filter(p => p.enabled).length)) : tr("dropsStepProxyOff") },
+          { n: 3, stageFilter: "ingested" as const, name: tr("dropsStepDnsName"), state: stepState.ingested > 0 ? tr("dropsStepQueued").replace("{n}", stepState.ingested.toLocaleString()) : tr("dropsStepClear") },
+          { n: 4, stageFilter: "dns_checked" as const, name: tr("dropsStepRegistryName"), state: stepState.dnsChecked > 0 ? tr("dropsStepQueued").replace("{n}", stepState.dnsChecked.toLocaleString()) : tr("dropsStepClear") },
+          { n: 5, stageFilter: "available" as const, name: tr("dropsStepResultName"), state: tr("dropsStepFound").replace("{n}", stepState.decided.toLocaleString()) },
         ]).map(step => {
           const live = step.n === stepState.current;
           // Step 2 is never "current": the pool is optional and out of the sequence.
           const dim = step.n === 2 && proxies.length === 0;
-          return <div key={step.n} style={{
+          // A step card is also a shortcut into the stage filter — it looked clickable and was
+          // not. Step 1 clears the stage, step 2 (the proxy pool) is not a stage at all.
+          const sf = step.stageFilter as "" | DropStage | null;
+          const clickable = sf !== null;
+          const filtering = clickable && sf !== "" && stage === sf;
+          return <div key={step.n}
+            role={clickable ? "button" : undefined} tabIndex={clickable ? 0 : undefined}
+            title={clickable ? (sf === "" ? tr("dropsStepClickAll") : tr("dropsStepClickHint")) : undefined}
+            onClick={clickable ? () => setStage(filtering ? "" : sf) : undefined}
+            onKeyDown={clickable ? e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setStage(filtering ? "" : sf); } } : undefined}
+            style={{
             flex: "1 1 150px", minWidth: 140, padding: "8px 10px", borderRadius: 9,
-            border: `1px solid ${live ? "var(--color-accent-blue)" : "var(--color-border)"}`,
-            background: live ? "rgba(10,132,255,0.06)" : "transparent",
+            border: `1px solid ${filtering ? "var(--color-accent-green, #34c759)" : live ? "var(--color-accent-blue)" : "var(--color-border)"}`,
+            background: filtering ? "rgba(52,199,89,0.08)" : live ? "rgba(10,132,255,0.06)" : "transparent",
             opacity: dim ? 0.6 : 1,
+            cursor: clickable ? "pointer" : "default",
           }}>
             <div style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}>{step.n}</div>
             <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--color-text-primary)" }}>{step.name}</div>
@@ -1808,98 +2049,118 @@ export default function DropsPage() {
       <span style={{ fontSize: 12, color: "var(--color-text-tertiary)" }}>{tr("dropsToxHint")}</span>
     </div>
 
-    {/* The funnel. Each chip is also the filter for its stage, because "show me those 1 910"
-        is the only thing anyone wants to do after reading the number. */}
-    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-      {STAGES.filter(s => (counts[s.value] ?? 0) > 0).map(s => {
-        const active = stage === s.value;
-        return <button key={s.value} onClick={() => setStage(active ? "" : s.value)} style={{
-          display: "flex", alignItems: "center", gap: 7, padding: "7px 13px", borderRadius: 9,
-          border: `1px solid ${active ? s.color : "var(--color-border)"}`,
-          background: active ? "var(--color-card-hover)" : "var(--color-card)",
-          color: "var(--color-text-secondary)", fontSize: 12, cursor: "pointer",
-        }}>
-          {tr(s.key)}
-          <b style={{ color: s.color, fontWeight: 800 }}>{counts[s.value]}</b>
-        </button>;
-      })}
-    </div>
+    {/* ONE filter panel. Folders, stages, search, run, zone, watch and the numeric ranges used
+        to live in four separate places (a chip row, a select bar, a range bar, and a conveyor
+        strip that looked clickable but was not), and it was impossible to tell which of them
+        was narrowing the table. Everything that narrows the table is here, every active filter
+        is highlighted, and one button clears them all. */}
+    <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <b style={{ fontSize: 13, color: "var(--color-text-primary)" }}>{tr("dropsFiltersTitle")}</b>
+        <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
+          {tr("dropsFiltersShown").replace("{n}", total.toLocaleString()).replace("{all}", totalAll.toLocaleString())}
+        </span>
+        <span style={{ flex: 1 }} />
+        {activeFilterCount > 0 && <button onClick={resetAllFilters} style={pagerBtn(false)}>
+          <X size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+          {tr("dropsFiltersReset").replace("{n}", String(activeFilterCount))}
+        </button>}
+      </div>
 
-    <div className="panel" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-      <Search size={16} color="var(--color-text-tertiary)" />
-      <input className="tool-input" style={{ flex: 1, minWidth: 180 }} value={q}
-        onChange={e => setQ(e.target.value)} placeholder={tr("dropsSearch")} />
-      <select className="tool-input" style={{ width: 190 }} value={runId} onChange={e => setRunId(e.target.value)}>
-        <option value="">{tr("dropsAllRuns")}</option>
-        {runs.map(r => <option key={r.id} value={r.id}>
-          {r.label || new Date(r.createdAt).toLocaleDateString()} · {r.total}
-        </option>)}
-      </select>
-      <select className="tool-input" style={{ width: 150 }} value={tld} onChange={e => setTld(e.target.value)}>
-        <option value="">{tr("dropsAllZones")}</option>
-        {zones.map(z => <option key={z} value={z}>.{z}</option>)}
-      </select>
-      <select className="tool-input" style={{ width: 160 }} value={groupId} onChange={e => setGroupId(e.target.value)}>
-        <option value="">{tr("dropsGroupAll")}</option>
-        <option value="none">{tr("dropsGroupNone")}</option>
-        {groups.map(g => <option key={g.id} value={g.id}>{g.name} ({g.count})</option>)}
-      </select>
-      <select className="tool-input" style={{ width: 170 }} value={watched}
-        onChange={e => setWatchedFilter(e.target.value as "" | "1")}>
-        <option value="">{tr("dropsWatchFilterAll")}</option>
-        <option value="1">{tr("dropsWatchFilterWatched")}</option>
-      </select>
-    </div>
+      {/* Folders — always all of them, with their sizes, so none can hide behind pagination. */}
+      <div style={filterRow}>
+        <span style={filterLabel} title={tr("dropsFilterFolderHint")}>{tr("dropsFilterFolder")}</span>
+        {([
+          { id: "", name: tr("dropsGroupAll"), count: folderTotal },
+          { id: "none", name: tr("dropsGroupNone"), count: ungrouped },
+          ...groups.map(g => ({ id: g.id, name: g.name, count: g.count as number | null })),
+        ]).map(f => <button key={f.id || "all"} onClick={() => setGroupId(f.id)} style={chip(groupId === f.id)}>
+          {f.name}{f.count != null && <b style={{ fontWeight: 800, marginLeft: 6 }}>{f.count.toLocaleString()}</b>}
+        </button>)}
+      </div>
 
-    {/* Numeric ranges — the "выделить всё с DR < 10 и удалить" flow. Empty field = no bound on
-        that side; every range also answers to "выбрать все по фильтру" bulk actions. */}
-    <div className="panel" style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap", fontSize: 12.5 }}
-      title={tr("dropsRangeHint")}>
-      <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-        <b style={{ color: "var(--color-text-secondary)" }}>DR</b>
-        <input className="tool-input" style={{ width: 64 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
-          value={drMin} onChange={e => setDrMin(e.target.value)} />
-        <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
-        <input className="tool-input" style={{ width: 64 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
-          value={drMax} onChange={e => setDrMax(e.target.value)} />
-        <label style={{ display: "flex", alignItems: "center", gap: 5, marginLeft: 6, color: "var(--color-text-secondary)", cursor: "pointer" }}
-          title={tr("dropsDrNoneHint")}>
-          <input type="checkbox" checked={drNullOnly} onChange={e => setDrNullOnly(e.target.checked)} />
-          {tr("dropsDrNone")}
+      {/* Stages. The counts are the whole catalogue's (they do not shrink with the filters) —
+          they say where the list is; clicking one narrows the table to it. */}
+      <div style={filterRow}>
+        <span style={filterLabel} title={tr("dropsFilterStageHint")}>{tr("dropsFilterStage")}</span>
+        <button onClick={() => setStage("")} style={chip(stage === "")}>
+          {tr("dropsFilterStageAll")}
+          {totalAll > 0 && <b style={{ fontWeight: 800, marginLeft: 6 }}>{totalAll.toLocaleString()}</b>}
+        </button>
+        {STAGES.filter(st => (counts[st.value] ?? 0) > 0 || stage === st.value).map(st => (
+          <button key={st.value} onClick={() => setStage(stage === st.value ? "" : st.value)}
+            style={{ ...chip(stage === st.value), ...(stage === st.value ? { borderColor: st.color } : {}) }}>
+            {tr(st.key)}
+            <b style={{ color: st.color, fontWeight: 800, marginLeft: 6 }}>{(counts[st.value] ?? 0).toLocaleString()}</b>
+          </button>
+        ))}
+      </div>
+
+      <div style={filterRow}>
+        <Search size={16} color="var(--color-text-tertiary)" />
+        <input className="tool-input" style={{ flex: 1, minWidth: 180, ...activeInput(q.trim() !== "") }} value={q}
+          onChange={e => setQ(e.target.value)} placeholder={tr("dropsSearch")} />
+        <select className="tool-input" style={{ width: 190, ...activeInput(runId !== "") }} value={runId} onChange={e => setRunId(e.target.value)}>
+          <option value="">{tr("dropsAllRuns")}</option>
+          {runs.map(r => <option key={r.id} value={r.id}>
+            {r.label || new Date(r.createdAt).toLocaleDateString()} · {r.total}
+          </option>)}
+        </select>
+        <select className="tool-input" style={{ width: 150, ...activeInput(tld !== "") }} value={tld} onChange={e => setTld(e.target.value)}>
+          <option value="">{tr("dropsAllZones")}</option>
+          {zones.map(z => <option key={z} value={z}>.{z}{zoneList[z] != null ? ` (${zoneList[z].toLocaleString()})` : ""}</option>)}
+        </select>
+        <select className="tool-input" style={{ width: 170, ...activeInput(watched !== "") }} value={watched}
+          onChange={e => setWatchedFilter(e.target.value as "" | "1")}>
+          <option value="">{tr("dropsWatchFilterAll")}</option>
+          <option value="1">{tr("dropsWatchFilterWatched")}</option>
+        </select>
+      </div>
+
+      {/* Numeric ranges — the "выделить всё с DR < 10 и удалить" flow. Empty field = no bound on
+          that side; every range also answers to "выбрать все по фильтру" bulk actions. */}
+      <div style={{ ...filterRow, gap: 14, fontSize: 12.5 }} title={tr("dropsRangeHint")}>
+        <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <b style={{ color: "var(--color-text-secondary)" }}>DR</b>
+          <input className="tool-input" style={{ width: 64, ...activeInput(drMin !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
+            value={drMin} onChange={e => setDrMin(e.target.value)} />
+          <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
+          <input className="tool-input" style={{ width: 64, ...activeInput(drMax !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
+            value={drMax} onChange={e => setDrMax(e.target.value)} />
+          <label style={{ display: "flex", alignItems: "center", gap: 5, marginLeft: 6, color: "var(--color-text-secondary)", cursor: "pointer" }}
+            title={tr("dropsDrNoneHint")}>
+            <input type="checkbox" checked={drNullOnly} onChange={e => setDrNullOnly(e.target.checked)} />
+            {tr("dropsDrNone")}
+          </label>
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <b style={{ color: "var(--color-text-secondary)" }}>{tr("dropsColRefdomains")}</b>
+          <input className="tool-input" style={{ width: 76, ...activeInput(refMin !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
+            value={refMin} onChange={e => setRefMin(e.target.value)} />
+          <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
+          <input className="tool-input" style={{ width: 76, ...activeInput(refMax !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
+            value={refMax} onChange={e => setRefMax(e.target.value)} />
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <b style={{ color: "var(--color-text-secondary)" }} title={tr("dropsTfHint")}>TF</b>
+          <input className="tool-input" style={{ width: 64, ...activeInput(tfMin !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
+            value={tfMin} onChange={e => setTfMin(e.target.value)} />
+          <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
+          <input className="tool-input" style={{ width: 64, ...activeInput(tfMax !== "") }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
+            value={tfMax} onChange={e => setTfMax(e.target.value)} />
+        </span>
+        <label style={{ display: "flex", alignItems: "center", gap: 5, color: "var(--color-text-secondary)", cursor: "pointer" }}
+          title={tr("dropsVetoHint")}>
+          <input type="checkbox" checked={noVetoOnly} onChange={e => setNoVetoOnly(e.target.checked)} />
+          {tr("dropsVetoNone")}
         </label>
-      </span>
-      <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-        <b style={{ color: "var(--color-text-secondary)" }}>{tr("dropsColRefdomains")}</b>
-        <input className="tool-input" style={{ width: 76 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
-          value={refMin} onChange={e => setRefMin(e.target.value)} />
-        <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
-        <input className="tool-input" style={{ width: 76 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
-          value={refMax} onChange={e => setRefMax(e.target.value)} />
-      </span>
-      <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
-        <b style={{ color: "var(--color-text-secondary)" }} title={tr("dropsTfHint")}>TF</b>
-        <input className="tool-input" style={{ width: 64 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeFrom")}
-          value={tfMin} onChange={e => setTfMin(e.target.value)} />
-        <span style={{ color: "var(--color-text-tertiary)" }}>–</span>
-        <input className="tool-input" style={{ width: 64 }} type="number" inputMode="numeric" placeholder={tr("dropsRangeTo")}
-          value={tfMax} onChange={e => setTfMax(e.target.value)} />
-      </span>
-      <label style={{ display: "flex", alignItems: "center", gap: 5, color: "var(--color-text-secondary)", cursor: "pointer" }}
-        title={tr("dropsVetoHint")}>
-        <input type="checkbox" checked={noVetoOnly} onChange={e => setNoVetoOnly(e.target.checked)} />
-        {tr("dropsVetoNone")}
-      </label>
-      {(drMin || drMax || drNullOnly || refMin || refMax || tfMin || tfMax || noVetoOnly) && <button
-        onClick={() => { setDrMin(""); setDrMax(""); setDrNullOnly(false); setRefMin(""); setRefMax(""); setTfMin(""); setTfMax(""); setNoVetoOnly(false); }}
-        style={pagerBtn(false)}>
-        {tr("dropsRangeClear")}
-      </button>}
+      </div>
     </div>
 
     {/* Enrichment. Every source states its cost up front: DR and Wayback are free, TF/CF bills
         Majestic units (about as cheap as enrichment gets), refdomains bill Ahrefs units and ask
         first. Acts on the selection, or on the visible page. */}
-    {(rows.length > 0 || enrichBusy) && <div className="panel" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12.5 }}>
+    {(visibleRows.length > 0 || enrichBusy) && <div className="panel" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12.5 }}>
       <span style={{ color: "var(--color-text-tertiary)" }}>{tr("dropsEnrichLabel")}</span>
       {/* While a DR pass is running this is its Stop button — same pattern as the DNS and
           registry stages, because a run-wide sweep can legitimately run for a while. */}
@@ -1949,6 +2210,16 @@ export default function DropsPage() {
           {tr("dropsOfAll").replace("{n}", totalAll.toLocaleString())}
         </span>}
         {loading && <Loader2 className="spin" size={14} color="var(--color-text-tertiary)" />}
+        {/* The page position up here too: with the pager only under a 200-row table, "page 1 of 2"
+            was invisible, and rows (whole folders, before groupFirst) on page 2 read as missing. */}
+        {listTotal > pageSize && <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--color-text-secondary)" }}>
+          <button onClick={() => setOffset(Math.max(0, offset - pageSize))} disabled={offset === 0}
+            aria-label={tr("dropsPrev")} style={{ ...pagerBtn(offset === 0), padding: "3px 8px" }}>←</button>
+          {sectioned && groupCountsF && Object.keys(groupCountsF).some(k => k !== "none") ? `${tr("dropsGroupNone")}: ` : ""}
+          {tr("dropsPageOf").replace("{from}", pageFrom.toLocaleString()).replace("{to}", pageTo.toLocaleString()).replace("{n}", listTotal.toLocaleString())}
+          <button onClick={() => setOffset(offset + pageSize)} disabled={lastPage}
+            aria-label={tr("dropsNext")} style={{ ...pagerBtn(lastPage), padding: "3px 8px" }}>→</button>
+        </span>}
         <span style={{ flex: 1 }} />
         {/* The loop closes here: an export goes back out the way it came in. Server-side under
             the current filter, not "whatever the table is holding" — the table has one page. */}
@@ -1988,18 +2259,21 @@ export default function DropsPage() {
           </select>
           <button onClick={() => void bulk("ungroup")} style={pagerBtn(false)}>{tr("dropsUngroup")}</button>
           <button onClick={() => {
-            if (selectAllFilter) void runRegistryCheck(undefined, filterPayload(), excludedIds.size ? [...excludedIds] : undefined);
-            else void runRegistryCheck([...selectedIds]);
+            // The checked rows go as row ids, not domain names: a selection can span pages (a
+            // group checkbox pulled in a whole folder), and only the server can resolve every
+            // id. Names would also match rows the user cannot see — a silently wider set.
+            if (selectAllFilter) void runRegistryCheck({ filter: filterPayload(), exclude: excludedIds.size ? [...excludedIds] : undefined });
+            else void runRegistryCheck({ ids: [...selectedIds] });
           }} style={pagerBtn(false)}>{tr("dropsBulkCheck")}</button>
           <button onClick={clearSelection} style={pagerBtn(false)}>{tr("dropsClearSelection")}</button>
         </>}
       </div>
 
-      {!loading && rows.length === 0 && <div style={{ padding: 34, textAlign: "center", fontSize: 13, color: "var(--color-text-secondary)" }}>
+      {!loading && segments.length === 0 && <div style={{ padding: 34, textAlign: "center", fontSize: 13, color: "var(--color-text-secondary)" }}>
         {tr("dropsEmpty")}
       </div>}
 
-      {rows.length > 0 && <div style={{ overflowX: "auto" }}>
+      {segments.length > 0 && <div style={{ overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
           <thead>
             <tr style={{ color: "var(--color-text-tertiary)", textAlign: "left" }}>
@@ -2018,8 +2292,31 @@ export default function DropsPage() {
             </tr>
           </thead>
           <tbody>
-            {segments.map(seg => seg.kind === "group" ? (() => {
-              const totalIn = groups.find(g => g.id === seg.id)?.count ?? seg.pageRows;
+            {segments.map(seg => seg.kind === "more" ? (
+              <tr key={`more-${seg.id}`}>
+                <td colSpan={COLUMNS.length + 1} style={{ padding: "6px 14px 10px 44px", borderBottom: "1px solid var(--color-border)" }}>
+                  {seg.loading
+                    ? <Loader2 className="spin" size={14} color="var(--color-text-tertiary)" />
+                    : <button onClick={() => void loadGroupRows(seg.id, seg.loaded + GROUP_SLICE * 2)} style={pagerBtn(false)}>
+                        {tr("dropsGroupShowMore")
+                          .replace("{n}", Math.min(GROUP_SLICE * 2, seg.total - seg.loaded).toLocaleString())
+                          .replace("{left}", (seg.total - seg.loaded).toLocaleString())}
+                      </button>}
+                </td>
+              </tr>
+            ) : seg.kind === "pile" ? (
+              <tr key="pile" style={{ background: "var(--color-bg)" }}>
+                <td colSpan={COLUMNS.length + 1} style={{ padding: "8px 14px", borderBottom: "1px solid var(--color-border)", borderTop: "2px solid var(--color-border)" }}>
+                  <b style={{ color: "var(--color-text-primary)" }}>{tr("dropsGroupNone")}</b>
+                  <span style={{ color: "var(--color-text-tertiary)", fontSize: 12, marginLeft: 8 }}>{seg.total.toLocaleString()}</span>
+                  {seg.total > pageSize && <span style={{ color: "var(--color-text-tertiary)", fontSize: 12, marginLeft: 8 }}>
+                    · {tr("dropsPileHint")}
+                  </span>}
+                </td>
+              </tr>
+            ) : seg.kind === "group" ? (() => {
+              // The group's size under the current filter — what its checkbox selects.
+              const totalIn = seg.total;
               const isCollapsed = !!collapsed[seg.id];
               // Truth first. Under "выделить всё" the group is full unless one of its rows is
               // a hole — and only this page's rows can be inspected, so a hole punched on
@@ -2056,7 +2353,7 @@ export default function DropsPage() {
                     <button onClick={() => void renameGroup(seg.id, seg.name)} aria-label={tr("dropsGroupRename")} style={groupBtn}>
                       <Pencil size={12} />
                     </button>
-                    <button onClick={() => void deleteGroup(seg.id, seg.name)} aria-label={tr("dropsBulkDelete")} style={groupBtn}>
+                    <button onClick={() => void deleteGroup(seg.id, seg.name)} aria-label={tr("dropsGroupDeleteHint")} title={tr("dropsGroupDeleteHint")} style={{ ...groupBtn, marginLeft: 10 }}>
                       <X size={13} />
                     </button>
                   </span>
@@ -2278,7 +2575,10 @@ export default function DropsPage() {
           <button onClick={() => setOffset(Math.max(0, offset - pageSize))} disabled={offset === 0} style={pagerBtn(offset === 0)}>
             ← {tr("dropsPrev")}
           </button>
-          <span>{pageFrom.toLocaleString()}–{pageTo.toLocaleString()} / {total.toLocaleString()}</span>
+          <span>
+            {sectioned && groupCountsF && Object.keys(groupCountsF).some(k => k !== "none") ? `${tr("dropsGroupNone")}: ` : ""}
+            {pageFrom.toLocaleString()}–{pageTo.toLocaleString()} / {listTotal.toLocaleString()}
+          </span>
           <button onClick={() => setOffset(offset + pageSize)} disabled={lastPage} style={pagerBtn(lastPage)}>
             {tr("dropsNext")} →
           </button>
@@ -2330,6 +2630,29 @@ const pagerSelect: React.CSSProperties = {
   border: "1px solid var(--color-border)", borderRadius: 7, background: "transparent",
   color: "var(--color-text-secondary)", padding: "5px 8px", fontSize: 12, cursor: "pointer",
 };
+
+/** One row of the filter panel: a label column, then its controls. */
+const filterRow: React.CSSProperties = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
+const filterLabel: React.CSSProperties = {
+  width: 110, cursor: "help", flex: "none", fontSize: 12, fontWeight: 600, color: "var(--color-text-tertiary)",
+};
+
+/** A filter chip — folders and stages. Active means "this is narrowing the table right now". */
+function chip(active: boolean): React.CSSProperties {
+  return {
+    display: "inline-flex", alignItems: "center", padding: "6px 12px", borderRadius: 9, fontSize: 12,
+    cursor: "pointer",
+    border: `1px solid ${active ? "var(--color-accent-blue)" : "var(--color-border)"}`,
+    background: active ? "rgba(10,132,255,0.10)" : "var(--color-card)",
+    color: active ? "var(--color-text-primary)" : "var(--color-text-secondary)",
+    fontWeight: active ? 600 : 400,
+  };
+}
+
+/** A filter input that is set gets the same accent as an active chip, so nothing narrows unseen. */
+function activeInput(active: boolean): React.CSSProperties {
+  return active ? { borderColor: "var(--color-accent-blue)", boxShadow: "0 0 0 1px var(--color-accent-blue)" } : {};
+}
 
 function pagerBtn(disabled: boolean): React.CSSProperties {
   return {

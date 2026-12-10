@@ -1,6 +1,7 @@
 // The only module in src/lib/drops that talks to the database. Everything else stays pure so it
 // can be tested without one; the interesting decisions here are about volume, not about logic.
 
+import { pickAcquiredGroup } from "./acquiredGroup";
 import { dbAny } from "@/lib/prisma";
 import { rawQuery } from "@/lib/db/raw";
 import { monthKey, readDrHistory } from "@/lib/seo/drHistory";
@@ -239,6 +240,13 @@ export interface CandidateFilter {
   offset?: number;
   orderBy?: CandidateSortField;
   orderDir?: "asc" | "desc";
+  /**
+   * Keep each group's rows contiguous across pages and put groups above the loose rows: order
+   * by group first (ungrouped last), then by the chosen field. Without it, "all folders" sorted by score interleaves every folder through
+   * every page, and a folder whose rows all score low simply is not on page 1 — the table
+   * renders its sections from the page, so the folder looked like it did not exist.
+   */
+  groupFirst?: boolean;
 }
 
 // `Number("  ")` is 0, so a whitespace-only field would become a real bound — trim strings
@@ -359,6 +367,15 @@ export interface CandidateScope {
 export const EXCLUDE_MAX = 500;
 
 /**
+ * The ceiling on an explicit `ids` payload — a group checkbox selects a whole folder, any size,
+ * so the list it posts can be thousands long. The store slices every SQL `IN` under this
+ * ceiling's real guard (CHUNK below); the cap exists only to keep a runaway request body
+ * honest, and it refuses loudly rather than truncating: a bulk action that silently skipped
+ * half the checked rows is the exact trap EXCLUDE_MAX exists to prevent.
+ */
+export const IDS_MAX = 10_000;
+
+/**
  * `everything under the filter` narrowed by the holes the user punched in it. Exported for the
  * test that pins the cap and the no-op case — a silently truncated list would act on rows the
  * user had unchecked, which is the one outcome this whole mechanism exists to prevent.
@@ -385,9 +402,15 @@ export async function listCandidates(userId: string, f: CandidateFilter = {}) {
   // Both SQLite and MySQL order NULL lowest, so asc puts unscored rows on top and desc sinks
   // them — consistent across engines without dialect-specific null clauses. Score-descending
   // (the default) additionally carries a stable second key so equal scores keep a fixed order.
-  const orderBy = column === "score" && dir === "desc"
-    ? [{ score: "desc" as const }, { createdAt: "desc" as const }]
-    : { [column]: dir };
+  const fieldOrder: Record<string, "asc" | "desc">[] = column === "score" && dir === "desc"
+    ? [{ score: "desc" }, { createdAt: "desc" }]
+    : [{ [column]: dir }];
+  // Groups on top, loose rows under them: `nulls: "last"` sends the ungrouped rows to the end
+  // on every engine (plain `asc` would put NULL first on both SQLite and MySQL). Groups follow
+  // creation order — cuids are time-ordered — the same order the group chips use.
+  const orderBy = f.groupFirst
+    ? [{ groupId: { sort: "asc" as const, nulls: "last" as const } }, ...fieldOrder]
+    : fieldOrder;
 
   const [rows, total] = await Promise.all([
     // The group name rides with the row so the table can render its sections without a
@@ -397,6 +420,37 @@ export async function listCandidates(userId: string, f: CandidateFilter = {}) {
   ]);
 
   return { rows, total, limit: take, offset: skip };
+}
+
+/**
+ * Rows per group under a filter, with the ungrouped pile as "none". "All groups" renders one
+ * section per group that has matches and pages only the pile, so it needs these counts
+ * without listing the rows. The filter's own group fields are ignored — this IS the split.
+ */
+export async function candidateGroupCounts(userId: string, f: CandidateFilter = {}): Promise<Record<string, number>> {
+  const where = buildCandidateWhere(userId, { ...f, groupId: undefined, ungrouped: undefined });
+  const grouped = (await db.dropCandidate.groupBy({
+    by: ["groupId"], where, _count: { _all: true },
+  })) as { groupId: string | null; _count: { _all: number } }[];
+  const out: Record<string, number> = {};
+  for (const g of grouped) out[g.groupId ?? "none"] = g._count._all;
+  return out;
+}
+
+/**
+ * Every zone in the user's catalogue with its row count — the zone filter's options. They used
+ * to be read off the rows on the current page, so a zone that happened to sit on page 2 could
+ * not be picked at all.
+ */
+export async function zoneCounts(userId: string): Promise<Record<string, number>> {
+  const grouped = (await db.dropCandidate.groupBy({
+    by: ["tld"],
+    where: { userId },
+    _count: { _all: true },
+  })) as { tld: string; _count: { _all: number } }[];
+  const out: Record<string, number> = {};
+  for (const g of grouped) if (g.tld) out[g.tld] = g._count._all;
+  return out;
 }
 
 /** Per-stage counts for the funnel widget. One grouped query, not one query per stage. */
@@ -450,7 +504,7 @@ export async function countPendingDns(userId: string, runId?: string): Promise<n
  */
 export async function pendingAvailabilityCandidates(
   userId: string,
-  opts: { runId?: string; limit?: number; domains?: string[]; filter?: CandidateFilter; exclude?: string[] } = {},
+  opts: { runId?: string; limit?: number; domains?: string[]; filter?: CandidateFilter; exclude?: string[]; ids?: string[] } = {},
 ): Promise<string[]> {
   const base = opts.filter
     ? applyExclusions(buildCandidateWhere(userId, opts.filter), opts.exclude)
@@ -458,19 +512,44 @@ export async function pendingAvailabilityCandidates(
   // Rows the registry refused earlier wait for their backoff to expire; without this a
   // throttled zone would be retried on every pass and never recover.
   const pending = { stage: { in: ["dns_checked", "checking"] as DropStage[] } };
+  const due = { OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }] };
+  const take = Math.min(Math.max(opts.limit ?? 40, 1), 200);
+
+  // An explicit row selection ("проверить реестр" over checked rows, a group checkbox's whole
+  // folder) can name thousands of ids — more than one SQL `IN` may carry on SQLite — so the
+  // selection is walked in CHUNK-sized queries until the batch cap fills. Order is oldest-first
+  // within a chunk; across chunks the selection's own order wins, which for a hand-checked set
+  // is the order the user built it in.
+  if (!opts.filter && opts.ids?.length) {
+    const out: string[] = [];
+    for (let i = 0; i < opts.ids.length && out.length < take; i += CHUNK) {
+      const rows = (await db.dropCandidate.findMany({
+        where: {
+          userId, ...pending, id: { in: opts.ids.slice(i, i + CHUNK) },
+          ...(opts.runId ? { runId: opts.runId } : {}), ...due,
+        },
+        orderBy: { createdAt: "asc" },
+        take: take - out.length,
+        select: { domain: true },
+      })) as { domain: string }[];
+      out.push(...rows.map(r => r.domain));
+    }
+    return out;
+  }
+
   const where = opts.filter
-    ? { ...base, AND: [pending, { OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }] }] }
+    ? { ...base, AND: [pending, due] }
     : {
         ...base,
         ...pending,
         ...(opts.runId ? { runId: opts.runId } : {}),
         ...(opts.domains?.length ? { domain: { in: opts.domains } } : {}),
-        OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }],
+        ...due,
       };
   const rows = (await db.dropCandidate.findMany({
     where,
     orderBy: { createdAt: "asc" },
-    take: Math.min(Math.max(opts.limit ?? 40, 1), 200),
+    take,
     select: { domain: true },
   })) as { domain: string }[];
   return rows.map(r => r.domain);
@@ -478,21 +557,30 @@ export async function pendingAvailabilityCandidates(
 
 export async function countPendingAvailability(
   userId: string,
-  runId?: string,
-  filter?: CandidateFilter,
-  exclude?: string[],
+  opts: { runId?: string; filter?: CandidateFilter; exclude?: string[]; ids?: string[] } = {},
 ): Promise<number> {
-  const base = filter
-    ? applyExclusions(buildCandidateWhere(userId, filter), exclude)
-    : ({ userId, ...(runId ? { runId } : {}) } as Record<string, unknown>);
-  const where = filter
-    ? { ...base, AND: [{ stage: { in: ["dns_checked", "checking"] as DropStage[] } }, { OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }] }] }
-    : {
-        ...base,
-        stage: { in: ["dns_checked", "checking"] as DropStage[] },
-        OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }],
-      };
-  return db.dropCandidate.count({ where });
+  const pending = { stage: { in: ["dns_checked", "checking"] as DropStage[] } };
+  const due = { OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: new Date() } }] };
+  // Same chunked walk as pendingAvailabilityCandidates: an explicit selection of any size must
+  // count whole, or "remaining" would lie the moment a folder grows past one SQL IN.
+  if (!opts.filter && opts.ids?.length) {
+    let total = 0;
+    for (let i = 0; i < opts.ids.length; i += CHUNK) {
+      total += await db.dropCandidate.count({
+        where: {
+          userId, ...pending, id: { in: opts.ids.slice(i, i + CHUNK) },
+          ...(opts.runId ? { runId: opts.runId } : {}), ...due,
+        },
+      });
+    }
+    return total;
+  }
+  const base = opts.filter
+    ? applyExclusions(buildCandidateWhere(userId, opts.filter), opts.exclude)
+    : ({ userId, ...(opts.runId ? { runId: opts.runId } : {}) } as Record<string, unknown>);
+  return db.dropCandidate.count({
+    where: opts.filter ? { ...base, AND: [pending, due] } : { ...base, ...pending, ...due },
+  });
 }
 
 /**
@@ -961,16 +1049,22 @@ export async function markAcquired(
   userId: string,
   scope: CandidateScope,
 ): Promise<{ id: string; domain: string }[]> {
-  const where = scope.ids?.length
-    ? { userId, id: { in: scope.ids } }
-    : scope.filter
-      ? applyExclusions(buildCandidateWhere(userId, scope.filter), scope.exclude)
-      : null;
-  if (!where) return [];
-
-  const rows = (await db.dropCandidate.findMany({
-    where, select: { id: true, domain: true },
-  })) as { id: string; domain: string }[];
+  // The id list rides in CHUNK-sized `IN`s, not one: a group checkbox can now hand this
+  // thousands of ids, and SQLite would refuse the single-query parameter count.
+  const rows: { id: string; domain: string }[] = [];
+  if (scope.ids?.length) {
+    for (let i = 0; i < scope.ids.length; i += CHUNK) {
+      rows.push(...(await db.dropCandidate.findMany({
+        where: { userId, id: { in: scope.ids.slice(i, i + CHUNK) } },
+        select: { id: true, domain: true },
+      })) as { id: string; domain: string }[]);
+    }
+  } else if (scope.filter) {
+    rows.push(...(await db.dropCandidate.findMany({
+      where: applyExclusions(buildCandidateWhere(userId, scope.filter), scope.exclude),
+      select: { id: true, domain: true },
+    })) as { id: string; domain: string }[]);
+  }
   if (!rows.length) return [];
 
   for (let i = 0; i < rows.length; i += CHUNK) {
@@ -1315,15 +1409,28 @@ export interface DropGroupRow {
   createdAt: string;
 }
 
-export async function listDropGroups(userId: string): Promise<DropGroupRow[]> {
-  const grouped = (await db.dropGroup.findMany({
-    where: { userId },
-    orderBy: { createdAt: "asc" },
-    include: { _count: { select: { candidates: true } } },
-  })) as { id: string; name: string; createdAt: Date; _count: { candidates: number } }[];
-  return grouped.map(g => ({
-    id: g.id, name: g.name, count: g._count.candidates, createdAt: g.createdAt.toISOString(),
-  }));
+/** What the group filter speaks: the folders plus the size of their complement. The catalogue
+ *  opens on "no folder" — the working pile — so that pile's count belongs next to the folders'. */
+export interface DropGroupsPayload {
+  groups: DropGroupRow[];
+  ungrouped: number;
+}
+
+export async function listDropGroups(userId: string): Promise<DropGroupsPayload> {
+  const [grouped, ungrouped] = await Promise.all([
+    db.dropGroup.findMany({
+      where: { userId },
+      orderBy: { createdAt: "asc" },
+      include: { _count: { select: { candidates: true } } },
+    }),
+    db.dropCandidate.count({ where: { userId, groupId: null } }),
+  ]);
+  return {
+    groups: (grouped as { id: string; name: string; createdAt: Date; _count: { candidates: number } }[]).map(g => ({
+      id: g.id, name: g.name, count: g._count.candidates, createdAt: g.createdAt.toISOString(),
+    })),
+    ungrouped,
+  };
 }
 
 export async function createDropGroup(userId: string, name: string): Promise<DropGroupRow> {
@@ -1333,11 +1440,25 @@ export async function createDropGroup(userId: string, name: string): Promise<Dro
   // ("в группу…", typo, retry) should not demand a delete first.
   const existing = (await db.dropGroup.findFirst({ where: { userId, name: clean } })) as { id: string; name: string; createdAt: Date } | null;
   if (existing) {
-    const groups = await listDropGroups(userId);
+    const { groups } = await listDropGroups(userId);
     return groups.find(g => g.id === existing.id) ?? { id: existing.id, name: existing.name, count: 0, createdAt: existing.createdAt.toISOString() };
   }
   const g = (await db.dropGroup.create({ data: { userId, name: clean } })) as { id: string; name: string; createdAt: Date };
   return { id: g.id, name: g.name, count: 0, createdAt: g.createdAt.toISOString() };
+}
+
+/**
+ * The group bought domains are filed into. Reuses any existing group that already plays that
+ * role under any interface language's name (see acquiredGroup.ts), otherwise creates one under
+ * `preferredName` — the caller passes a name already checked against the table.
+ */
+export async function ensureAcquiredGroup(userId: string, preferredName: string): Promise<string> {
+  const all = (await db.dropGroup.findMany({
+    where: { userId }, select: { id: true, name: true, createdAt: true },
+  })) as { id: string; name: string; createdAt: Date }[];
+  const hit = pickAcquiredGroup(all);
+  if (hit) return hit.id;
+  return (await createDropGroup(userId, preferredName)).id;
 }
 
 export async function renameDropGroup(userId: string, groupId: string, name: string): Promise<boolean> {

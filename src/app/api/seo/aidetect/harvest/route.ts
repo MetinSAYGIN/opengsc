@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { workspaceUserId } from "@/lib/team/workspace";
 import { runSerp } from "@/lib/seo/serp";
+import { serpConfigReady } from "@/lib/seo/serpReadiness";
 import { scrapeMany } from "@/lib/seo/scrape";
 import { normalizeForCorpus, tokenize } from "@/lib/seo/aidetect";
 
@@ -27,7 +28,7 @@ export async function POST(req: Request) {
   if (!targets.length) {
     if (!keyword) return NextResponse.json({ error: "no_keyword" }, { status: 400 });
     const serpKey = String(b.serpKey ?? "");
-    if (!serpKey) return NextResponse.json({ error: "no_serp_key" }, { status: 400 });
+    if (!serpConfigReady(String(b.serpProvider || "serper"), serpKey)) return NextResponse.json({ error: "no_serp_key" }, { status: 400 });
     const serp = await runSerp(String(b.serpProvider || "serper"), serpKey, keyword, {
       baseUrl: b.serpBaseUrl ? String(b.serpBaseUrl) : undefined,
       gl: b.gl, hl: b.hl, num: want, engine: "google",
@@ -45,9 +46,15 @@ export async function POST(req: Request) {
     .filter(p => p.ok)
     .map(p => {
       const text = normalizeForCorpus(`${p.title} ${p.metaDescription} ${p.textSample}`);
-      return { url: p.url, title: p.title, via: p.via, words: tokenize(text).length, text };
+      // `raw` keeps the page's Markdown (tables, headings, links) for the Originality tab, which
+      // compares facts and structure — the corpus normaliser strips table rows, and a sibling's
+      // prices living in a table would otherwise read as absent and inflate the target's score.
+      const raw = b.raw ? (p.contentMarkdown || p.textSample) : undefined;
+      return { url: p.url, title: p.title, via: p.via, words: tokenize(text).length, text, raw };
     })
-    .filter(d => d.words >= 150);
+    // Sibling pages for the Originality tab are often short templates — those are exactly the
+    // ones to compare against, so the corpus floor does not apply to them.
+    .filter(d => d.words >= (b.raw ? 30 : 150));
 
   return NextResponse.json({
     docs,
